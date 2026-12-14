@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -29,6 +30,11 @@ class CompilationResult:
 
 class LeanCompiler:
     """Lean4 编译器封装：真实 / 模拟 双模式"""
+
+    # 全局串行锁：每次 `lake env lean` 都要把数 GB 的 Mathlib .olean 读进内存，
+    # 并发跑两个会互相抢 I/O 与页缓存（实测 20s 的编译被拖到 400s+）。
+    # 用一把类级锁保证同一时刻只有一个 lean 进程在跑。
+    _RUN_LOCK = threading.Lock()
 
     # Lean lake 项目根目录（本文件位于 <root>/app/compiler.py，
     # lakefile.toml、Mathlib 依赖与预编译缓存都在仓库根目录）
@@ -84,9 +90,11 @@ class LeanCompiler:
         on_progress(elapsed_seconds) 可选：编译期间心跳回调。
         """
         if self._has_ws:
-            return self._compile_with_ws(lean_code, on_progress=on_progress)
+            with self._RUN_LOCK:
+                return self._compile_with_ws(lean_code, on_progress=on_progress)
         if self._lean_bin:
-            return self._compile_real(lean_code, on_progress=on_progress)
+            with self._RUN_LOCK:
+                return self._compile_real(lean_code, on_progress=on_progress)
         return self._compile_mock(lean_code)
 
     def parse_output(self, output: str, returncode: int) -> CompilationResult:
@@ -120,19 +128,21 @@ class LeanCompiler:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(probe_code)
             if self._has_ws:
-                proc = subprocess.run(
-                    [self._lake_bin, "env", "lean", tmp_name],
-                    capture_output=True, text=True, timeout=900,
-                    encoding="utf-8", errors="replace",
-                    cwd=self._WS_DIR, env=self._subprocess_env(),
-                )
+                with self._RUN_LOCK:
+                    proc = subprocess.run(
+                        [self._lake_bin, "env", "lean", tmp_name],
+                        capture_output=True, text=True, timeout=900,
+                        encoding="utf-8", errors="replace",
+                        cwd=self._WS_DIR, env=self._subprocess_env(),
+                    )
             else:
-                proc = subprocess.run(
-                    ["lean", tmp_path],
-                    capture_output=True, text=True, timeout=120,
-                    encoding="utf-8", errors="replace",
-                    cwd=os.path.dirname(tmp_path),
-                )
+                with self._RUN_LOCK:
+                    proc = subprocess.run(
+                        ["lean", tmp_path],
+                        capture_output=True, text=True, timeout=120,
+                        encoding="utf-8", errors="replace",
+                        cwd=os.path.dirname(tmp_path),
+                    )
             output = (proc.stdout or "") + "\n" + (proc.stderr or "")
         except Exception:
             return {n: None for n in names}
@@ -160,6 +170,111 @@ class LeanCompiler:
                 continue
             i += 1
         return sigs
+
+    # ---------- 定理依赖探针：#deps 取证明项里直接引用的定理 ----------
+
+    # 在待测代码末尾注入一个 #deps 命令：从环境里取出该定理的证明项，
+    # 遍历证明项用到的常量，只保留「定理」（thmInfo），过滤掉递归子/构造子/定义。
+    _DEPS_PREAMBLE = '''open Lean Elab Command in
+elab "#deps " n:ident : command => do
+  let env ← getEnv
+  match env.find? n.getId with
+  | none => throwError "未找到声明 {n.getId}"
+  | some ci =>
+    match ci with
+    | .thmInfo v =>
+      let mut names : Array Name := #[]
+      for c in v.value.getUsedConstants do
+        if let some cci := env.find? c then
+          if let .thmInfo _ := cci then
+            names := names.push c
+      logInfo m!"##DEPS {n.getId}\\n{String.intercalate "\\n" (names.toList.map (fun x => x.toString))}"
+    | _ => throwError "该声明不是定理（只有 theorem/lemma 能查依赖）"
+'''
+
+    def probe_deps(self, lean_code: str, names: list[str],
+                   on_progress: Optional[Callable[[int], None]] = None) -> dict[str, list[str]] | None:
+        """查询每个定理直接依赖的定理（证明项里出现、且本身是定理的常量）。
+
+        返回 {定理名: [依赖定理名…]}；内核不可用或编译失败时返回 None。
+        on_progress(elapsed_seconds)：编译期间心跳（Mathlib 加载很慢，UI 需要提示）。
+        """
+        if not self.kernel_available() or not names:
+            return None
+
+        # #deps 依赖 Lean 元编程库；已有 import 时直接补在文件头之后也合法
+        head = "import Lean\n" if "import Lean" not in lean_code[:400] else ""
+        body = (head + lean_code.rstrip() + "\n\n" + self._DEPS_PREAMBLE + "\n"
+                + "\n".join(f"#deps {n}" for n in names) + "\n")
+
+        # 复用 compile_code_raw：同一把串行锁 + 统一心跳 + 临时文件管理
+        try:
+            _res, output = self.compile_code_raw(body, on_progress=on_progress)
+        except Exception:
+            return None
+
+        result: dict[str, list[str]] = {}
+        for m in re.finditer(r"##DEPS[ \t]+(\S+)[ \t]*((?:\r?\n[^\r\n]*)*)", output or ""):
+            thm = m.group(1)
+            deps = [ln.strip() for ln in m.group(2).splitlines()
+                    if ln.strip() and not ln.strip().startswith(("error", "warning", "info"))]
+            result[thm] = deps
+        return result or None
+
+    # ---------- 直接编译单个文件（纯核心库，不加载 Mathlib） ----------
+
+    def run_lean_file(self, path: str, timeout: int = 180) -> tuple[bool, str]:
+        """直接用 `lean <文件名>` 编译一个独立文件，返回 (是否成功, 合并输出)。
+
+        不经过 lake，因此不加载 Mathlib —— 适合只依赖核心库的脚本
+        （例如 logic/FirstOrder.lean），耗时仅数秒。
+        """
+        if not self._lean_bin:
+            return False, "未检测到 lean 命令（请检查 elan / Lean 工具链）"
+        if not os.path.isfile(path):
+            return False, f"文件不存在：{path}"
+        try:
+            with self._RUN_LOCK:
+                proc = subprocess.run(
+                    [self._lean_bin, os.path.basename(path)],
+                    cwd=os.path.dirname(os.path.abspath(path)),
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=timeout,
+                )
+        except subprocess.TimeoutExpired:
+            return False, f"编译超时（超过 {timeout} 秒）"
+        except Exception as e:  # noqa: BLE001
+            return False, f"编译失败：{e}"
+        out = (proc.stdout or "") + (proc.stderr or "")
+        return proc.returncode == 0, out
+
+    def run_lake_build(self, cwd: str, target: str | None = None,
+                       timeout: int = 300) -> tuple[bool, str]:
+        """在某个 Lake 包目录里跑 `lake build`，返回 (是否成功, 合并输出)。
+
+        用于多文件模块化项目（文件之间用 import 相连，单个文件无法独立编译）。
+        `#eval` 的输出会以 `info:` 诊断形式出现在输出里。
+        """
+        if not self._lean_bin:
+            return False, "未检测到 lean/lake 命令（请检查 elan / Lean 工具链）"
+        if not os.path.isdir(cwd):
+            return False, f"目录不存在：{cwd}"
+        cmd = ["lake", "build"] + ([target] if target else [])
+        env = dict(os.environ)
+        bin_dir = os.path.dirname(self._lean_bin)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        try:
+            with self._RUN_LOCK:
+                proc = subprocess.run(
+                    cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=timeout, env=env,
+                )
+        except subprocess.TimeoutExpired:
+            return False, f"构建超时（超过 {timeout} 秒）"
+        except Exception as e:  # noqa: BLE001
+            return False, f"构建失败：{e}"
+        out = (proc.stdout or "") + (proc.stderr or "")
+        return proc.returncode == 0, out
 
     # ---------- 真实编译（带 Mathlib） ----------
 

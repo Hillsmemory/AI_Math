@@ -14,6 +14,8 @@ Tab5 定理检索与形式化：本地知识库加权检索 → LLM 候选兜底
 
 import base64
 import hashlib
+import html
+import io
 import json
 import os
 import re
@@ -455,6 +457,329 @@ else:
     st.warning("未检测到 Lean4，将使用静态语法检查（模拟模式）", icon="⚠️")
 
 
+# ============ Mathlib 预热 ============
+# 每次 `lake env lean` 都是新进程，要重新把数 GB 的 Mathlib .olean 读进来。
+# 实测：页缓存冷 200s / 热 18s。启动时后台预热一次，避免用户第一轮白等三分钟。
+
+@st.cache_resource(show_spinner=False)
+def _prewarm_mathlib(_compiler) -> bool:
+    """后台线程跑一次 import Mathlib，把 olean 灌进系统页缓存（仅每进程一次）"""
+    def _run():
+        try:
+            _compiler.compile_code_raw("import Mathlib\n")
+        except Exception:
+            pass
+    threading.Thread(target=_run, daemon=True).start()
+    return True
+
+
+if compiler.has_mathlib:
+    _prewarm_mathlib(compiler)
+
+
+# ============ 定理依赖展示（命题证明 / 结构化形式化 / 证明翻译 共用） ============
+
+def render_dependencies(code: str, cache_key: str = ""):
+    """展示该证明**直接依赖**的定理。
+
+    依赖来自 Lean 环境里的证明项：取该定理的 value，遍历其中出现的常量，
+    只保留本身是定理（thmInfo）的那些，因此不含递归子/构造子，也不展开间接依赖。
+    """
+    names = re.findall(r"\b(?:theorem|lemma)\s+([A-Za-z_][\w'.]*)", code or "")
+    if not names:
+        return
+
+    key = "deps_" + hashlib.md5(((cache_key or "") + (code or "")).encode("utf-8")).hexdigest()
+    with st.expander("📚 直接依赖的定理"):
+        st.caption("只列该证明直接引用到的定理（取自 Lean 证明项，不展开其间接依赖）")
+        if st.button("🔍 分析定理依赖", key=f"btn_{key}"):
+            with st.spinner("正在读取 Lean 证明项..."):
+                st.session_state[key] = compiler.probe_deps(code, names)
+        if key not in st.session_state:
+            return
+        res = st.session_state[key]
+        if res is None:
+            st.caption("依赖分析不可用：需要可用的 Lean 内核，且代码需能编译通过")
+            return
+        for n in names:
+            deps = res.get(n)
+            if deps is None:
+                st.caption(f"`{n}`：未取到依赖（该声明可能未通过编译）")
+            elif not deps:
+                st.caption(f"`{n}`：没有直接依赖的定理（纯基础构造）")
+            else:
+                st.markdown(f"**`{n}`** 直接依赖 **{len(deps)}** 个定理")
+                st.code("\n".join(deps), language="text")
+
+
+# 内部/工程性常量的解释性名字（≤20 个字，可带横线）
+_DEP_EXPLAIN = {
+    "congrArg": "同余引理-函数值相等",
+    "congr": "同余引理-整体替换",
+    "id": "恒等函数",
+    "rfl": "自反性",
+    "Eq.ndrec": "等式替换-依赖改写",
+    "Eq.mp": "等式前向推导",
+    "Eq.mpr": "等式反向推导",
+    "Eq.symm": "等式对称性",
+    "Eq.trans": "等式传递性",
+    "propext": "命题外延公理",
+    "Quot.sound": "商类型相等",
+    "Quot.lift": "商类型提升",
+    "Quot.ind": "商类型归纳",
+    "Classical.choice": "选择公理",
+    "Classical.em": "排中律",
+    "funext": "函数外延性",
+    "sorryAx": "未完成占位符",
+}
+
+
+def _dep_label(name: str) -> tuple[str, str]:
+    """给依赖定理起名：有正式名字的给正式名字，否则给解释性名字。
+
+    返回 (展示名, 来源)，来源 ∈ {"正式名", "解释名"}。
+    解释性名字限制在 20 个字以内（字母名 30 个以内）。
+    """
+    if name in _DEP_EXPLAIN:
+        return _DEP_EXPLAIN[name], "解释名"
+    if name.startswith("_private") or name.startswith("_@"):
+        return "内部实现引理", "解释名"
+    # 带命名空间的（Nat.add_zero / And.intro）都是正式的数学名字
+    if "." in name:
+        return name, "正式名"
+    # 无命名空间的小驼峰常量（congrArg 一类）是工程性工具，给解释性名字
+    if name[:1].islower():
+        return f"内部辅助-{name}"[:20], "解释名"
+    return name, "正式名"
+
+
+def _export_translation_docx(markdown: str, code: str, deps: list[dict] | None,
+                             title: str) -> bytes | None:
+    """把证明翻译（Markdown）连同 Lean 原文、依赖定理表导出为 .docx 字节流。
+
+    python-docx 未安装时返回 None，由调用方给出提示。
+    """
+    try:
+        from docx import Document
+        from docx.shared import Pt
+        from docx.oxml.ns import qn
+    except ImportError:
+        return None
+
+    doc = Document()
+
+    # 正文中文字体
+    normal = doc.styles["Normal"]
+    normal.font.name = "微软雅黑"
+    normal.font.size = Pt(10.5)
+    try:
+        normal.element.get_or_add_rPr().rFonts.set(qn("w:eastAsia"), "微软雅黑")
+    except Exception:
+        pass
+
+    doc.add_heading(title or "证明翻译", level=0)
+    doc.add_paragraph(f"生成时间：{time.strftime('%Y-%m-%d %H:%M')}")
+
+    # ---- Lean4 原文 ----
+    doc.add_heading("Lean4 原文", level=1)
+    p = doc.add_paragraph()
+    run = p.add_run(code or "")
+    run.font.name = "Consolas"
+    run.font.size = Pt(9)
+
+    # ---- 直接依赖的定理 ----
+    if deps:
+        doc.add_heading("直接依赖的定理", level=1)
+        table = doc.add_table(rows=1, cols=3)
+        table.style = "Light Grid Accent 1"
+        for cell, text in zip(table.rows[0].cells, ("依赖定理", "名称", "来源")):
+            cell.text = text
+        for row in deps:
+            cells = table.add_row().cells
+            cells[0].text = str(row.get("依赖定理", ""))
+            cells[1].text = str(row.get("名称", ""))
+            cells[2].text = str(row.get("来源", ""))
+
+    # ---- 翻译正文（简易 Markdown → Word） ----
+    doc.add_heading("翻译讲解", level=1)
+
+    def _write_inline(paragraph, text: str):
+        """处理行内 **加粗** 与 `代码`"""
+        for part in re.split(r"(\*\*.+?\*\*|`[^`]+`)", text):
+            if not part:
+                continue
+            if part.startswith("**") and part.endswith("**") and len(part) > 4:
+                r = paragraph.add_run(part[2:-2])
+                r.bold = True
+            elif part.startswith("`") and part.endswith("`") and len(part) > 2:
+                r = paragraph.add_run(part[1:-1])
+                r.font.name = "Consolas"
+            else:
+                paragraph.add_run(part)
+
+    lines = (markdown or "").splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        s = line.strip()
+
+        # 代码块
+        if s.startswith("```"):
+            block = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                block.append(lines[i])
+                i += 1
+            i += 1
+            if block:
+                cp = doc.add_paragraph()
+                cr = cp.add_run("\n".join(block))
+                cr.font.name = "Consolas"
+                cr.font.size = Pt(9)
+            continue
+
+        # 表格
+        if s.startswith("|"):
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                row = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if not all(set(c) <= set("-: ") for c in row):
+                    rows.append(row)
+                i += 1
+            if rows:
+                width = max(len(r) for r in rows)
+                t = doc.add_table(rows=0, cols=width)
+                t.style = "Light Grid Accent 1"
+                for r in rows:
+                    cells = t.add_row().cells
+                    for j in range(width):
+                        cells[j].text = r[j] if j < len(r) else ""
+            continue
+
+        if not s:
+            i += 1
+            continue
+
+        if s.startswith("#"):
+            level = len(s) - len(s.lstrip("#"))
+            doc.add_heading(s.lstrip("# ").strip(), level=min(level, 4))
+        elif s.startswith(("- ", "* ")):
+            _write_inline(doc.add_paragraph(style="List Bullet"), s[2:])
+        elif re.match(r"^\d+[.)]\s+", s):
+            _write_inline(doc.add_paragraph(style="List Number"), re.sub(r"^\d+[.)]\s+", "", s))
+        elif s.startswith(">"):
+            _write_inline(doc.add_paragraph(style="Intense Quote"), s.lstrip("> ").strip())
+        else:
+            _write_inline(doc.add_paragraph(), s)
+        i += 1
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def render_proof_translation(code: str, cache_key: str = ""):
+    """命题证明页的「证明翻译」：中文讲解 + 直接依赖定理的名字标注"""
+    st.subheader("📖 证明翻译")
+    names = re.findall(r"\b(?:theorem|lemma)\s+([A-Za-z_][\w'.]*)", code or "")
+    if not names:
+        st.caption("未识别到 theorem/lemma 声明，无法生成翻译")
+        return
+
+    base = hashlib.md5(((cache_key or "") + (code or "")).encode("utf-8")).hexdigest()
+    dkey, tkey, ekey = "pdeps_" + base, "ptrans_" + base, "ptranserr_" + base
+
+    # ---- 直接依赖的定理（正式名优先，否则解释名） ----
+    if st.button("🔍 标出直接依赖的定理", key="pd_" + base):
+        _ph = st.empty()
+        _ph.caption("⏳ 正在读取 Lean 证明项...（Mathlib 加载较慢，通常 20 秒到 3 分钟）")
+
+        def _hb(sec: int):
+            _ph.caption(f"⏳ 正在读取 Lean 证明项...已等待 {sec} 秒（Mathlib 首次加载较慢，请稍候）")
+
+        st.session_state[dkey] = compiler.probe_deps(code, names, on_progress=_hb)
+        _ph.empty()
+
+    if dkey in st.session_state:
+        res = st.session_state[dkey]
+        if res is None:
+            st.caption("依赖分析不可用：需要可用的 Lean 内核，且代码需能编译通过")
+        else:
+            for n in names:
+                deps = res.get(n) or []
+                if not deps:
+                    st.caption(f"`{n}`：没有直接依赖的定理（纯基础构造）")
+                    continue
+                rows = []
+                for d in deps:
+                    label, kind = _dep_label(d)
+                    rows.append({
+                        "依赖定理": d if kind == "正式名" else "（无正式名）",
+                        "名称": label,
+                        "来源": kind,
+                    })
+                st.markdown(f"**`{n}`** 直接依赖 **{len(deps)}** 个定理")
+                st.table(rows)
+        st.caption("说明：只列证明项里直接出现的定理，不展开其间接依赖；"
+                   "工程性常量为解释性名字（≤20 字）。")
+
+    # ---- 中文翻译讲解 ----
+    if st.button("🈶 生成证明翻译", key="pt_" + base):
+        if not api_key:
+            st.session_state[ekey] = "需要 API Key 才能生成翻译讲解"
+        elif not LLMClient.is_available():
+            st.session_state[ekey] = "未安装 openai 包，请运行：pip install openai"
+        else:
+            with st.spinner("调用 LLM 翻译证明..."):
+                try:
+                    llm = LLMClient.from_preset(model_name, api_key=api_key)
+                    translator = LeanTranslator(
+                        llm_client=llm, mathlib_context=compiler.has_mathlib
+                    )
+                    r = translator.translate(code)
+                    if r.success:
+                        st.session_state[tkey] = r.markdown
+                        st.session_state.pop(ekey, None)
+                    else:
+                        st.session_state[ekey] = r.error or "翻译失败"
+                except Exception as e:
+                    st.session_state[ekey] = str(e)
+
+    _err = st.session_state.get(ekey)
+    if _err:
+        st.warning(f"翻译失败：{_err}")
+    _md = st.session_state.get(tkey)
+    if _md:
+        st.markdown(_md)
+
+        # 导出为 Word：把翻译正文 + Lean 原文 + 依赖定理表一起写进 .docx
+        _dep_rows = None
+        _deps = st.session_state.get(dkey)
+        if _deps:
+            _dep_rows = []
+            for _n in names:
+                for _dep in (_deps.get(_n) or []):
+                    _label, _kind = _dep_label(_dep)
+                    _dep_rows.append({
+                        "依赖定理": _dep if _kind == "正式名" else "（无正式名）",
+                        "名称": _label,
+                        "来源": _kind,
+                    })
+        _docx = _export_translation_docx(
+            _md, code, _dep_rows, f"证明翻译：{names[0]}"
+        )
+        if _docx is None:
+            st.caption("未安装 python-docx，无法导出 Word（pip install python-docx）")
+        else:
+            st.download_button(
+                label="📥 导出为 Word 文档",
+                data=_docx,
+                file_name=f"证明翻译_{names[0]}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                key="dl_" + base,
+            )
+
+
 # ============ 侧边栏设置 ============
 
 with st.sidebar:
@@ -611,10 +936,320 @@ with st.sidebar:
     st.caption(f"Mathlib rev：`{mathlib_rev or '未锁定'}`")
 
 
+# ---- 依赖网：从 FirstOrder.lean 源码解析"谁引用了谁的证明" ----
+
+_FOL_DECL_RE = re.compile(
+    r"^(?:private\s+|protected\s+)?(def|theorem|abbrev|inductive)\s+([A-Za-z_][\w'.]*)")
+_FOL_NS_RE = re.compile(r"^namespace\s+([A-Za-z_][\w'.]*)\s*$")
+_FOL_END_RE = re.compile(r"^end(?:\s+([A-Za-z_][\w'.]*))?\s*$")
+_FOL_TOK_RE = re.compile(r"[A-Za-z_][\w']*(?:\.[A-Za-z_][\w']*)*")
+_FOL_NS_STYLE = {
+    "Derive": ("#dbeafe", "#1e3a8a"),
+    "Q": ("#dcfce7", "#14532d"),
+    "Thm": ("#fef3c7", "#78350f"),
+}
+# 其它项目（通用 .lean 文件）按命名空间轮流取色
+_FOL_PALETTE = [
+    ("#dbeafe", "#1e3a8a"), ("#dcfce7", "#14532d"), ("#fef3c7", "#78350f"),
+    ("#fae8ff", "#701a75"), ("#e0f2fe", "#075985"), ("#fee2e2", "#7f1d1d"),
+]
+
+
+def _safe_join(root: str, rel: str) -> str | None:
+    """把用户输入的相对路径安全地拼到 root 下；越界（../、绝对路径）返回 None。"""
+    root_abs = os.path.abspath(root)
+    p = os.path.abspath(os.path.join(root_abs, (rel or "").replace("\\", "/")))
+    if p == root_abs or p.startswith(root_abs + os.sep):
+        return p
+    return None
+
+
+def _preceding_doc(raw_lines: list[str], idx: int) -> str:
+    """取声明正上方那一段 `/- ... -/` 或 `/-- ... -/` 注释的首行文字（中文说明）。"""
+    j = idx - 1
+    while j >= 0 and raw_lines[j].strip() == "":
+        j -= 1
+    if j < 0 or "-/" not in raw_lines[j]:
+        return ""
+    k = j
+    while k >= 0 and "/-" not in raw_lines[k]:
+        k -= 1
+    if k < 0:
+        return ""
+    for ln in raw_lines[k:j + 1]:
+        ln = ln.strip().lstrip("/-!").strip().replace("-/", "").strip()
+        if ln and not ln.startswith("-"):
+            return ln[:16]
+    return ""
+
+
+def _short_label(s: str) -> str:
+    """把一段中文说明压成 16 字以内的节点标签：优先取冒号前的短语，其次取公式前的短语。"""
+    s = s.replace("**", "").replace("`", "").strip()
+    for sep in ("：", "；", ":"):
+        i = s.find(sep)
+        if 1 < i <= 14:
+            return s[:i].strip()
+    i = s.find(" ")
+    if i >= 3:
+        return s[:i].strip()
+    return s[:16].strip()
+
+
+def _lean_file_title(raw: str) -> str:
+    """从一个 .lean 文件开头的模块注释里抽取中文短标题（取第一个 `# ` 标题行）。
+
+    没有标题时退回注释块的第一句，再退回空串。
+    """
+    m = re.search(r"/-!?(.*?)-/", raw, flags=re.S)
+    if not m:
+        return ""
+    body = m.group(1)
+    for ln in body.splitlines():
+        ln = ln.strip()
+        if ln.startswith("#"):
+            return ln.lstrip("#").strip()[:16]
+    for ln in body.splitlines():
+        ln = ln.strip().lstrip("#").strip()
+        if ln:
+            return ln[:16]
+    return ""
+
+
+def _fol_collect(paths: list[str]) -> dict[str, dict]:
+    """把若干 .lean 文件里声明的 def/theorem/abbrev/inductive 收集成一张表。
+
+    键是完整名字（命名空间用 `.` 连接）；每项含 file/line/end，便于回读源码片段，
+    另带 `title`（该文件模块注释里的中文短标题，用作图上节点的中文注释）。
+    """
+    decls: dict[str, dict] = {}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        _title = _lean_file_title(raw)
+        _raw_lines = raw.splitlines()
+        raw = re.sub(r"/-.*?-/", lambda m: "\n" * m.group(0).count("\n"), raw, flags=re.S)
+        lines = [re.sub(r"--.*$", "", ln) for ln in raw.splitlines()]
+
+        ns: list[str] = []
+        cur: dict | None = None
+        for idx, ln in enumerate(lines):
+            m = _FOL_NS_RE.match(ln)
+            if m:
+                if cur is not None:
+                    cur["end"] = idx
+                    cur = None
+                ns.append(m.group(1))
+                continue
+            if _FOL_END_RE.match(ln):
+                if cur is not None:
+                    cur["end"] = idx
+                    cur = None
+                if len(ns) > 1:
+                    ns.pop()
+                continue
+            m = _FOL_DECL_RE.match(ln)
+            if m:
+                if cur is not None:
+                    cur["end"] = idx
+                full = ".".join(ns + [m.group(2)])
+                cur = {"full": full, "short": m.group(2), "ns": ns[-1] if ns else "",
+                       "kind": m.group(1), "lines": [ln], "ord": len(decls),
+                       "line": idx, "end": len(lines), "file": path,
+                       "header": _title,
+                       "doc": _preceding_doc(_raw_lines, idx)}
+                decls[full] = cur
+                continue
+            if cur is None:
+                continue
+            if ln == "" or ln[:1] in (" ", "\t"):
+                cur["lines"].append(ln)      # 缩进行属于当前声明
+            else:
+                cur["end"] = idx             # 顶层其它命令：声明结束
+                cur = None
+    return decls
+
+
+def _fol_build_nodes(decls: dict[str, dict], require_derive: bool = True) -> list[dict]:
+    """在收集好的声明表上解析"谁引用了谁的证明"，返回按源码顺序排好的节点列表。"""
+    items = {
+        k: v for k, v in decls.items()
+        if v["kind"] != "inductive"
+        and (not require_derive or "Derive" in "\n".join(v["lines"]))
+    }
+    by_short: dict[str, list[str]] = {}
+    for k, v in items.items():
+        by_short.setdefault(v["short"], []).append(k)
+    _file_count: dict[str, int] = {}
+    for v in items.values():
+        _file_count[v["file"]] = _file_count.get(v["file"], 0) + 1
+
+    _roots = sorted({k.split(".")[0] for k in items}) or ["FOL"]
+
+    def _prefixes(nsname: str) -> list[str]:
+        out: list[str] = []
+        for r in _roots:
+            out += [r + ".", r + "." + nsname + "."]
+        return out
+
+    out: list[dict] = []
+    for k, v in items.items():
+        body = "\n".join(v["lines"])
+        found: list[str] = []
+        for tok in set(_FOL_TOK_RE.findall(body)):
+            cand: str | None = None
+            if tok in items:
+                cand = tok
+            elif "." in tok:                     # 省略了命名空间前缀
+                for pre in _prefixes(v["ns"]):
+                    if pre + tok in items:
+                        cand = pre + tok
+                        break
+            else:
+                same = [x for x in by_short.get(tok, []) if items[x]["ns"] == v["ns"]]
+                pool = same or by_short.get(tok, [])
+                if len(pool) == 1:
+                    cand = pool[0]
+            if cand and cand != k:
+                found.append(cand)
+        # 一文件一条证明时用文件标题（更精炼），文件里有多条声明时用声明上方注释
+        _one_per_file = _file_count.get(v["file"], 0) == 1
+        title = (v.get("header") if _one_per_file and v.get("header") else
+                 v.get("doc") or v.get("header") or "")
+        out.append({"full": k, "short": v["short"], "ns": v["ns"], "ord": v["ord"],
+                    "line": v["line"], "end": v["end"], "file": v["file"],
+                    "title": _short_label(title),
+                    "deps": sorted(set(found), key=lambda x: items[x]["ord"])})
+    return out
+
+
+def _fol_parse_deps(path: str, require_derive: bool = True) -> list[dict]:
+    """解析单个 .lean 文件里的已证条目及其直接依赖。"""
+    return _fol_build_nodes(_fol_collect([path]), require_derive)
+
+
+def _fol_parse_deps_multi(paths: list[str], require_derive: bool = True) -> list[dict]:
+    """解析一组 .lean 文件（同一项目的模块化工程），依赖可以跨文件。
+
+    `require_derive=True`（一阶逻辑项目）：只保留签名或证明体中出现 `Derive` 的
+    证明级引理；`require_derive=False`（通用项目）：保留所有 def/theorem/abbrev。
+    """
+    return _fol_build_nodes(_fol_collect(paths), require_derive)
+
+
+def _fol_dep_fig(nodes: list[dict], show_meta: bool = True):
+    """把依赖关系画成可点击的分层有向图（Plotly）。
+
+    返回 (figure, 节点数, 边数, 层数)；点击某个节点后 figure 会通过
+    `on_select` 把该节点的 `customdata`（完整名字）回传给 Streamlit。
+    """
+    if not show_meta:
+        nodes = [n for n in nodes if n["ns"] == "Thm"]
+    meta = {n["full"]: n for n in nodes}
+    deps = {n["full"]: [d for d in n["deps"] if d in meta] for n in nodes}
+    if not meta:
+        return None, 0, 0, 0
+
+    level: dict[str, int] = {}
+
+    def lvl(n: str) -> int:
+        if n not in level:
+            level[n] = 0 if not deps[n] else 1 + max(lvl(x) for x in deps[n])
+        return level[n]
+
+    for n in deps:
+        lvl(n)
+    maxl = max(level.values())
+
+    rows: dict[int, list[str]] = {}
+    for n in sorted(deps, key=lambda x: meta[x]["ord"]):
+        rows.setdefault(level[n], []).append(n)
+
+    xs: dict[str, float] = {}
+    for _, names in rows.items():
+        x = 0.0
+        for n in names:
+            xs[n] = x
+            x += max(3.0, 0.22 * len(meta[n]["short"]) + 1.2)
+
+    import plotly.graph_objects as go
+
+    fig = go.Figure()
+    ex, ey, n_edges = [], [], 0
+    for n, ds in deps.items():
+        for d in ds:
+            ex += [xs[d], xs[n], None]
+            ey += [level[d], level[n], None]
+            n_edges += 1
+    fig.add_trace(go.Scatter(
+        x=ex, y=ey, mode="lines", hoverinfo="skip", showlegend=False,
+        line=dict(color="#c9cfdb", width=0.9),
+    ))
+
+    _names = {"Derive": "Derive 元推演层", "Q": "Q 量词工具层", "Thm": "Thm 内定理"}
+    for _i, ns in enumerate(sorted({meta[k]["ns"] for k in deps})):
+        group = [n for n in deps if meta[n]["ns"] == ns]
+        if not group:
+            continue
+        fill, ink = _FOL_NS_STYLE.get(ns) or _FOL_PALETTE[_i % len(_FOL_PALETTE)]
+        hover = []
+        for n in group:
+            tip = f"{meta[n]['full']}　·　L{level[n]}"
+            if meta[n].get("title"):
+                tip = f"{meta[n]['title']}　|　{tip}"
+            tip += ("　← " + "、".join(d.rsplit(".", 1)[-1] for d in deps[n])) if deps[n] \
+                else "　（只由公理 / MP / Gen 搭出）"
+            hover.append(tip)
+        fig.add_trace(go.Scatter(
+            x=[xs[n] for n in group], y=[level[n] for n in group],
+            mode="markers+text",
+            marker=dict(size=11, color=fill, line=dict(color=ink, width=1.2), symbol="square"),
+            text=[meta[n]["short"] + (f"<br>{meta[n]['title']}" if meta[n].get("title") else "")
+                  for n in group],
+            textposition="bottom center",
+            textfont=dict(size=8, color="#374151"),
+            customdata=group,
+            hovertext=hover, hoverinfo="text",
+            name=_names.get(ns, ns),
+        ))
+
+    fig.update_layout(
+        height=int(min(1400, 92 * (maxl + 1) + 70)),
+        margin=dict(l=8, r=8, t=34, b=8),
+        plot_bgcolor="#ffffff", paper_bgcolor="#ffffff",
+        xaxis=dict(visible=False, fixedrange=False),
+        yaxis=dict(visible=False, fixedrange=False, range=[-0.55, maxl + 0.55]),
+        legend=dict(orientation="h", y=1.02, x=0, font=dict(size=11)),
+        hoverlabel=dict(font_size=11, bgcolor="#ffffff"),
+        dragmode=False,             # 关掉拖拽层，点击才能落到节点上
+        clickmode="event+select",   # 单击即选中该节点，触发 on_select 回传
+    )
+    return fig, len(deps), n_edges, maxl + 1
+
+
+@st.dialog("节点证明", width="large")
+def _fol_proof_dialog(full: str, snippet: str, lo: int, hi: int,
+                      deps_txt: str, users_txt: str):
+    """点击依赖网节点后弹出的证明窗口。"""
+    st.markdown(f"**`{full}`**　·　源码第 {lo}–{hi} 行")
+    _d1, _d2 = st.columns(2)
+    with _d1:
+        st.markdown("**直接依赖**：" + deps_txt)
+    with _d2:
+        st.markdown("**被以下条目引用**：" + users_txt)
+    st.code(snippet, language="lean")
+    st.caption("`theorem ... := by` / `def ... :=` 下面是完整证明；"
+               "「直接依赖」是它调用过的引理，「被以下条目引用」是把它的结论当引理用的条目。")
+
+
 # ============ Tab 结构 ============
 
-tab_gen, tab_struct, tab_trans, tab_chk, tab_proj, tab_theorem = st.tabs(
-    ["🪄 命题证明", "📐 结构化形式化", "📖 证明翻译", "🔍 证明检查", "📁 项目管理", "📚 定理检索与形式化"]
+tab_gen, tab_struct, tab_trans, tab_chk, tab_proj, tab_theorem, tab_fol, tab_lean_ax = st.tabs(
+    ["🪄 命题证明", "📐 结构化形式化", "📖 证明翻译", "🔍 证明检查", "📁 项目管理",
+     "📚 定理检索与形式化", "🧩 一阶逻辑", "🧬 Lean 4 公理体系"]
 )
 
 
@@ -729,6 +1364,7 @@ with tab_gen:
         if result.final_explanation:
             st.info(f"💡 {result.final_explanation}")
         st.code(result.final_code, language="lean")
+        render_proof_translation(result.final_code, "gen")
 
         col_dl, col_tr = st.columns([1, 1])
         with col_dl:
@@ -928,6 +1564,8 @@ theorem even_square_div4 (n : Nat) (h : Even n) : 4 ∣ n ^ 2 := by
         with st.expander("📄 原始 Lean4 代码", expanded=False):
             st.code(source_code, language="lean")
 
+        render_dependencies(source_code, "trans")
+
         st.markdown(markdown)
 
         st.download_button(
@@ -941,7 +1579,11 @@ theorem even_square_div4 (n : Nat) (h : Even n) : 4 ∣ n ^ 2 := by
     if demo_only_btn:
         demo_md = get_demo_translation(demo_trans_choice)
         if demo_md:
-            render_translation(demo_md, demo_trans_code_map.get(demo_trans_choice, ""), is_demo=True)
+            st.session_state.trans_display = {
+                "md": demo_md,
+                "code": demo_trans_code_map.get(demo_trans_choice, ""),
+                "demo": True,
+            }
         else:
             st.warning("该示例暂无预置翻译，请使用真实模式（填入 API Key）或选其他示例")
 
@@ -959,7 +1601,7 @@ theorem even_square_div4 (n : Nat) (h : Even n) : 4 ∣ n ^ 2 := by
             if matched_key:
                 demo_md = get_demo_translation(matched_key)
                 if demo_md:
-                    render_translation(demo_md, code, is_demo=True)
+                    st.session_state.trans_display = {"md": demo_md, "code": code, "demo": True}
                 else:
                     st.warning("匹配到示例但暂无预置翻译")
             else:
@@ -992,7 +1634,12 @@ theorem even_square_div4 (n : Nat) (h : Even n) : 4 ∣ n ^ 2 := by
                 if translate_error:
                     st.error(f"错误：{translate_error}")
                 elif result is not None and result.success:
-                    render_translation(result.markdown, code)
+                    st.session_state.trans_display = {"md": result.markdown, "code": code, "demo": False}
+
+    # 回放上一次翻译结果：让「分析定理依赖」等内嵌按钮触发的 rerun 不会清空结果
+    _trans_prev = st.session_state.get("trans_display")
+    if _trans_prev:
+        render_translation(_trans_prev["md"], _trans_prev["code"], is_demo=_trans_prev.get("demo", False))
 
 
 # =====================================================
@@ -1098,6 +1745,275 @@ with tab_chk:
 with tab_proj:
     st.subheader("📁 Lean4 项目辅助管理")
     st.caption("扫描 .lean 文件、索引 theorem、发现未完成证明、批量构建、AI 项目诊断")
+
+    # ---- 按项目划分的管理面板（projects/<name>/，含文件系统操作与项目内证明关系网） ----
+    st.markdown("#### 🗂 项目")
+    _PROJ_ROOT = os.path.join(_WS_DIR, "projects")
+    os.makedirs(_PROJ_ROOT, exist_ok=True)
+
+    def _read_projects() -> list[dict]:
+        out: list[dict] = []
+        for nm in sorted(os.listdir(_PROJ_ROOT)):
+            d = os.path.join(_PROJ_ROOT, nm)
+            if not os.path.isdir(d) or nm.startswith("."):
+                continue
+            item = {"name": nm, "dir": d, "title": nm, "desc": "", "kind": "lean", "entry": ""}
+            mf = os.path.join(d, "project.json")
+            if os.path.isfile(mf):
+                try:
+                    with open(mf, encoding="utf-8") as f:
+                        item.update({k: v for k, v in json.load(f).items() if k in item})
+                except (OSError, ValueError):
+                    pass
+            out.append(item)
+        return out
+
+    _projs = _read_projects()
+    _pc1, _pc2 = st.columns([4, 1])
+    with _pc1:
+        if _projs:
+            _labels = [f"{p['title']}　·　projects/{p['name']}" for p in _projs]
+            _pi = st.selectbox("选择项目", list(range(len(_projs))),
+                               format_func=lambda i: _labels[i], key="pm_pick")
+            _proj = _projs[_pi]
+        else:
+            _proj = None
+            st.info("`projects/` 下还没有项目，用右侧「➕ 新建项目」创建一个。")
+    with _pc2:
+        with st.popover("➕ 新建项目", use_container_width=True):
+            _nn = st.text_input("目录名（英文/数字/-_）", key="pm_new_nm", placeholder="group-theory")
+            _nt = st.text_input("显示名", key="pm_new_tt")
+            _nd = st.text_area("描述", key="pm_new_ds", height=80)
+            if st.button("创建项目", type="primary", key="pm_new_go"):
+                _nm = re.sub(r"[^0-9A-Za-z_\-]+", "-", (_nn or "").strip()).strip("-")
+                if not _nm:
+                    st.error("目录名不能为空（只允许英文/数字/-_）")
+                elif os.path.exists(os.path.join(_PROJ_ROOT, _nm)):
+                    st.error("同名项目已存在")
+                else:
+                    _d = os.path.join(_PROJ_ROOT, _nm)
+                    os.makedirs(_d, exist_ok=True)
+                    with open(os.path.join(_d, "project.json"), "w",
+                              encoding="utf-8", newline="\n") as _f:
+                        json.dump({"name": _nm, "title": _nt or _nm, "desc": _nd,
+                                   "kind": "lean", "entry": ""},
+                                  _f, ensure_ascii=False, indent=2)
+                    st.success(f"已创建 projects/{_nm}")
+                    st.rerun()
+
+    if _proj:
+        _pd = _proj["dir"]
+        st.markdown(
+            f"**{_proj['title']}**　·　`projects/{_proj['name']}`"
+            + (f"　·　入口 `{_proj['entry']}`" if _proj.get("entry") else "")
+        )
+        if _proj.get("desc"):
+            st.caption(_proj["desc"])
+
+        _pscan = ProjectManager(_pd).scan()
+        _s1, _s2, _s3, _s4 = st.columns(4)
+        _s1.metric("📄 文件数", _pscan.total_files)
+        _s2.metric("📐 声明数", _pscan.total_decls)
+        _s3.metric("⚠️ sorry", _pscan.total_sorry)
+        _s4.metric("📝 总行数", _pscan.total_lines)
+
+        # 文件清单（含目录），供后续操作复用
+        _rows: list[dict] = []
+        for _r, _ds, _fs in os.walk(_pd):
+            _ds[:] = sorted(x for x in _ds if not x.startswith(".")
+                            and x not in ("__pycache__", ".lake"))
+            for _d in _ds:
+                _rows.append({"类型": "📁 目录",
+                              "路径": os.path.relpath(os.path.join(_r, _d), _pd).replace("\\", "/"),
+                              "大小": "—", "修改时间": ""})
+            for _f in sorted(_fs):
+                _fp = os.path.join(_r, _f)
+                _size = os.path.getsize(_fp)
+                _rows.append({"类型": "📄 文件",
+                              "路径": os.path.relpath(_fp, _pd).replace("\\", "/"),
+                              "大小": (f"{_size / 1024:.1f} KB" if _size >= 1024 else f"{_size} B"),
+                              "修改时间": time.strftime("%m-%d %H:%M",
+                                                        time.localtime(os.path.getmtime(_fp)))})
+        _files_rel = [r["路径"] for r in _rows if r["类型"] == "📄 文件"]
+        _lean_rel = [p for p in _files_rel if p.endswith(".lean")]
+
+        _mt1, _mt2, _mt3 = st.tabs(["🗂 文件系统", "🕸 证明关系网", "🧰 编译与诊断"])
+        with _mt1:
+            st.dataframe(pd.DataFrame(_rows), use_container_width=True, hide_index=True,
+                         height=min(420, 38 * len(_rows) + 40))
+            _oc1, _oc2, _oc3 = st.columns(3)
+            with _oc1:
+                st.markdown("**新建**")
+                _npath = st.text_input("相对路径", key="pm_npath",
+                                       placeholder="如 logic/Lemma.lean")
+                _nkind = st.radio("类型", ["文件", "目录"], horizontal=True, key="pm_nkind")
+                if st.button("创建", key="pm_create", use_container_width=True):
+                    _t = _safe_join(_pd, _npath or "")
+                    if not _t or not (_npath or "").strip():
+                        st.error("路径非法或为空")
+                    elif os.path.exists(_t):
+                        st.error("目标已存在")
+                    else:
+                        try:
+                            if _nkind == "目录":
+                                os.makedirs(_t, exist_ok=True)
+                            else:
+                                os.makedirs(os.path.dirname(_t) or _pd, exist_ok=True)
+                                with open(_t, "w", encoding="utf-8", newline="\n"):
+                                    pass
+                            st.success("已创建")
+                            st.rerun()
+                        except OSError as _e:
+                            st.error(f"创建失败：{_e}")
+            with _oc2:
+                st.markdown("**重命名 / 删除**")
+                _tgt = st.selectbox("目标文件", _files_rel or [""], key="pm_tgt")
+                _nrel = st.text_input("新相对路径（重命名用）", key="pm_nrel")
+                _r1, _r2 = st.columns(2)
+                if _r1.button("重命名", key="pm_rename", use_container_width=True) and _tgt:
+                    _src_p = _safe_join(_pd, _tgt)
+                    _dst_p = _safe_join(_pd, _nrel or "")
+                    if not _dst_p or not (_nrel or "").strip():
+                        st.error("新路径非法")
+                    elif os.path.exists(_dst_p):
+                        st.error("目标已存在")
+                    else:
+                        try:
+                            os.makedirs(os.path.dirname(_dst_p) or _pd, exist_ok=True)
+                            os.replace(_src_p, _dst_p)
+                            st.success("已重命名")
+                            st.rerun()
+                        except OSError as _e:
+                            st.error(f"重命名失败：{_e}")
+                if _r2.button("删除", key="pm_delete", use_container_width=True) and _tgt:
+                    _p_del = _safe_join(_pd, _tgt)
+                    try:
+                        os.remove(_p_del)
+                        st.success(f"已删除 {_tgt}")
+                        st.rerun()
+                    except OSError as _e:
+                        st.error(f"删除失败：{_e}")
+            with _oc3:
+                st.markdown("**上传**")
+                _up = st.file_uploader("上传到项目根目录", key="pm_upload")
+                if _up is not None and st.button("写入文件", key="pm_up_go",
+                                                 use_container_width=True):
+                    try:
+                        with open(os.path.join(_pd, _up.name), "wb") as _f:
+                            _f.write(_up.getbuffer())
+                        st.success(f"已写入 {_up.name}")
+                        st.rerun()
+                    except OSError as _e:
+                        st.error(f"写入失败：{_e}")
+
+            st.markdown("**编辑内容**")
+            _edf = st.selectbox("选择文件", _files_rel or [""], key="pm_edf")
+            if _edf:
+                _edp = _safe_join(_pd, _edf)
+                try:
+                    with open(_edp, encoding="utf-8") as _f:
+                        _cur_txt = _f.read()
+                except (OSError, UnicodeDecodeError):
+                    _cur_txt = ""
+                    st.warning("该文件不是 UTF-8 文本，无法在线编辑（可在下方新建文件后粘贴内容）")
+                _new_txt = st.text_area("内容", value=_cur_txt, height=300, key=f"pm_txt_{_edf}")
+                if st.button("💾 保存", type="primary", key="pm_save"):
+                    try:
+                        with open(_edp, "w", encoding="utf-8", newline="\n") as _f:
+                            _f.write(_new_txt)
+                        st.success(f"已保存 {_edf}")
+                        st.rerun()
+                    except OSError as _e:
+                        st.error(f"保存失败：{_e}")
+
+        with _mt2:
+            if not _lean_rel:
+                st.info("该项目还没有 `.lean` 文件，先到「🗂 文件系统」新建一个。")
+            else:
+                _all_abs = [p for p in (_safe_join(_pd, r) for r in _lean_rel) if p]
+                _req = _proj.get("kind") == "fol"
+                _dnodes = _fol_parse_deps_multi(_all_abs, require_derive=_req)
+                if not _dnodes:
+                    _dnodes = _fol_parse_deps_multi(_all_abs, require_derive=False)
+                if not _dnodes:
+                    st.info("该项目的定义之间没有可识别的引用关系。")
+                else:
+                    st.caption(f"整个项目 {len(_all_abs)} 个 `.lean` 文件一起解析，依赖可以跨文件。")
+                    _dby = {n["full"]: n for n in _dnodes}
+                    _drev: dict[str, list[str]] = {n["full"]: [] for n in _dnodes}
+                    for _n in _dnodes:
+                        for _d in _n["deps"]:
+                            if _d in _drev:
+                                _drev[_d].append(_n["short"])
+                    _dfig, _n1, _n2, _n3 = _fol_dep_fig(_dnodes, show_meta=True)
+                    with st.container(border=True):
+                        st.caption(f"{_n1} 个条目 · {_n2} 条依赖边 · 最长链 {_n3} 层　|　"
+                                   "点击节点查看该证明；滚轮可缩放")
+                        _dev = st.plotly_chart(
+                            _dfig, use_container_width=True, key=f"pm_dep_{_proj['name']}",
+                            on_select="rerun", selection_mode="points",
+                            config={"displayModeBar": False, "scrollZoom": True},
+                        )
+                        _dpts = ((_dev or {}).get("selection") or {}).get("points") or []
+                        if _dpts:
+                            _dpick = _dpts[0].get("customdata")
+                            _dnd = _dby.get(_dpick)
+                            if _dnd:
+                                _dlines = open(_dnd["file"], encoding="utf-8").read().splitlines()
+                                _fol_proof_dialog(
+                                    _dnd["full"],
+                                    "\n".join(_dlines[_dnd["line"]:_dnd["end"]]).rstrip(),
+                                    _dnd["line"] + 1, _dnd["end"],
+                                    "、".join(f"`{d.rsplit('.', 1)[-1]}`" for d in _dnd["deps"])
+                                    or "（无已证引理依赖）",
+                                    "、".join(f"`{x}`" for x in sorted(set(_drev[_dnd["full"]]))) or "—",
+                                )
+
+        with _mt3:
+            _has_lake = os.path.isfile(os.path.join(_pd, "lakefile.toml"))
+            _entry2 = st.selectbox(
+                "编译入口（该目录有 lakefile.toml 时走 `lake build` 编译整个包）",
+                _lean_rel or [""], key="pm_cc")
+            _c1, _c2 = st.columns(2)
+            with _c1:
+                if st.button("🔍 编译体检", use_container_width=True, key="pm_cc_go") and _entry2:
+                    if _has_lake:
+                        with st.spinner("lake build ..."):
+                            _cok, _cout = compiler.run_lake_build(_pd, timeout=900)
+                    else:
+                        with st.spinner(f"编译 {_entry2} ..."):
+                            _cok, _cout = compiler.run_lean_file(_safe_join(_pd, _entry2), timeout=180)
+                    _cerrs = [ln for ln in (_cout or "").splitlines() if ": error" in ln]
+                    if _cok and not _cerrs:
+                        st.success(f"✅ {_entry2} 编译通过，0 error")
+                    else:
+                        st.error(f"❌ {_entry2} 编译未通过，共 {len(_cerrs)} 条错误")
+                        st.code((_cout or "")[:4000], language="text")
+            with _c2:
+                if st.button("🏗️ 编译整个项目", use_container_width=True, key="pm_build_go"):
+                    if _has_lake:
+                        with st.spinner("lake build ..."):
+                            _b1, _b2 = compiler.run_lake_build(_pd, timeout=900)
+                        _be = [ln for ln in (_b2 or "").splitlines() if ": error" in ln]
+                        if _b1 and not _be:
+                            st.success("✅ lake build 通过，0 error")
+                        else:
+                            st.error(f"❌ lake build 失败，共 {len(_be)} 条错误")
+                            st.code((_b2 or "")[:4000], language="text")
+                    else:
+                        st.caption("该目录没有 lakefile.toml，逐个编译其中的 .lean 文件。")
+                        _bad = 0
+                        for _rel in _lean_rel:
+                            _ok1, _o1 = compiler.run_lean_file(_safe_join(_pd, _rel), timeout=180)
+                            _e1 = [ln for ln in (_o1 or "").splitlines() if ": error" in ln]
+                            if not (_ok1 and not _e1):
+                                _bad += 1
+                                st.error(f"❌ {_rel}：{len(_e1)} 条错误")
+                        if _bad == 0:
+                            st.success(f"✅ {len(_lean_rel)} 个文件全部编译通过")
+
+    st.divider()
+    st.markdown("#### 🧰 仓库级扫描 / 构建 / AI 诊断")
 
     # 项目根目录
     _default_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1467,3 +2383,623 @@ with tab_theorem:
                     st.code(it["code"], language="lean")
                 for err in it["errors"]:
                     st.markdown(f"- `{err}`")
+
+
+# =====================================================
+# Tab 6：一阶逻辑
+# =====================================================
+
+
+with tab_fol:
+    _fol_dir = os.path.join(_WS_DIR, "projects", "first-order-logic")
+    _fol_path = os.path.join(_fol_dir, "FirstOrder.lean")          # barrel（模块化工程的入口）
+    _fol_trees_path = os.path.join(_fol_dir, "logic", "firstorder_trees.txt")
+    _fol_files = sorted(
+        os.path.join(_r, _f)
+        for _r, _ds, _fs in os.walk(_fol_dir)
+        for _f in _fs if _f.endswith(".lean")
+    )
+    if not _fol_files:
+        st.error(f"未找到形式化文件：{os.path.join(_fol_dir, 'FirstOrder')}*.lean")
+    else:
+        _fol_mtime = max(os.path.getmtime(p) for p in _fol_files)
+
+        col_a, col_b = st.columns([1, 2])
+        with col_a:
+            if st.button("⚙️ 重新编译（刷新证明树）", type="primary", use_container_width=True,
+                         key="fol_run_btn"):
+                with st.spinner(f"正在 lake build {len(_fol_files)} 个模块（不加载 Mathlib）..."):
+                    _ok, _out = compiler.run_lake_build(_fol_dir, timeout=600)
+                if _ok and (_out or "").strip():
+                    with open(_fol_trees_path, "w", encoding="utf-8", newline="\n") as _f:
+                        _f.write(_out)
+                    st.session_state["fol_msg"] = ("ok", _out)
+                else:
+                    st.session_state["fol_msg"] = ("bad", _out or "")
+        with col_b:
+            st.caption(f"模块化工程：{len(_fol_files)} 个 `.lean` 文件，`lake build` 编译（不加载 Mathlib）；"
+                       "输出已缓存到 `firstorder_trees.txt`")
+
+        # 证明树输出：优先用本次编译结果，否则读缓存文件（打开页面即可看到）
+        _raw: str | None = None
+        _bad: str | None = None
+        _cached = os.path.isfile(_fol_trees_path)
+        _msg = st.session_state.get("fol_msg")
+        if _msg:
+            if _msg[0] == "ok":
+                _raw = _msg[1]
+            else:
+                _bad = _msg[1]
+        elif _cached:
+            with open(_fol_trees_path, encoding="utf-8") as _f:
+                _raw = _f.read()
+            if os.path.getmtime(_fol_trees_path) < _fol_mtime:
+                st.warning("证明树缓存生成时间早于源码的修改时间，"
+                           "可能不是最新结果，可点击「⚙️ 重新编译」刷新。")
+
+        # 证明树分区解析：lake 输出形如 `info: FirstOrder/ProofTrees.lean:18:0: ===== ... =====`
+        _sections: list[tuple[str, str]] = []
+        if _raw:
+            _cur_title, _cur_lines = None, []
+            for _line in _raw.splitlines():
+                _body_ln = re.sub(r"^info: [^:]+:\d+:\d+: ?", "", _line)
+                if _body_ln.startswith("=====") and _body_ln.rstrip().endswith("====="):
+                    if _cur_title is not None:
+                        _sections.append((_cur_title, "\n".join(_cur_lines).strip("\n")))
+                    _cur_title = _body_ln.strip("= ").strip()
+                    _cur_lines = []
+                elif _cur_title is not None:
+                    _cur_lines.append(_body_ln)
+            if _cur_title is not None:
+                _sections.append((_cur_title, "\n".join(_cur_lines).strip("\n")))
+
+        _src = open(_fol_path, encoding="utf-8").read() if os.path.isfile(_fol_path) else ""
+        _n_lines = _src.count("\n") + 1
+        _n_all_lines = sum(1 for p in _fol_files
+                           for _ in open(p, encoding="utf-8", errors="replace"))
+
+        sub_src, sub_tree, sub_ax, sub_dep = st.tabs([
+            "📄 证明文件（模块化工程）",
+            "🌳 证明树 / 定理清单",
+            "📐 公理体系详解",
+            "🕸 证明依赖网",
+        ])
+        with sub_src:
+            _rel_files = [os.path.relpath(p, _fol_dir).replace("\\", "/") for p in _fol_files]
+            _pick_f = st.selectbox(
+                f"工程共 {len(_rel_files)} 个 `.lean` 文件（合计 {_n_all_lines} 行），选一个查看：",
+                _rel_files, key="fol_src_pick",
+            )
+            _pick_abs = os.path.join(_fol_dir, _pick_f)
+            with open(_pick_abs, encoding="utf-8") as _f:
+                _pick_src = _f.read()
+            st.caption(f"{_pick_f} · {_pick_src.count(chr(10)) + 1} 行 · {len(_pick_src)} 字符")
+            st.download_button("📥 下载该文件", data=_pick_src,
+                               file_name=os.path.basename(_pick_f), mime="text/plain")
+            st.code(_pick_src, language="lean")
+
+        with sub_tree:
+            if _bad is not None:
+                st.error("编译未通过（理论上不应发生），原始输出如下：")
+                st.code(_bad, language="text")
+            elif _raw is None:
+                st.info("点击左上角「⚙️ 重新编译（刷新证明树）」即可编译文件并生成可打印的证明树。")
+            elif not _sections:
+                st.warning("编译通过，但未解析到证明树输出。原始输出：")
+                st.code(_raw, language="text")
+            else:
+                st.success(f"✅ Lean 编译通过，共 {len(_sections)} 棵可打印的证明树"
+                           "（每行缩进表示一条推演规则对上方子证明的应用）")
+                for _title, _body in _sections:
+                    with st.expander(f"🌳 {_title}", expanded=True):
+                        st.code(_body, language="text")
+
+        with sub_ax:
+            st.markdown(
+                """
+#### 1. 语言：项、原子公式、合式公式
+
+**项（term）**：`t ::= x | c`，即变元或常元（若需要函数符号，再加 `f(t₁,…,tₙ)`）。
+Lean 中对应 `Term.var n` 与 `Term.const c`，`Term.vars t` 给出项中出现的变元。
+
+**原子公式**：`P(t₁,…,tₙ)` 与 `t₁ = t₂`。
+Lean 中对应 `atom p ts`（`p` 是谓词符号编号，`ts` 是项列表）；编号 **100 保留给等词**，
+`eq s t` 就是 `atom 100 [s, t]`。
+
+**合式公式（formula）**：
+
+```
+φ ::= P(t₁,…,tₙ) | t₁ = t₂ | ⊥ | φ → ψ | ∀x φ
+```
+
+即 **4 个构造子**：`atom`、`falsum`、`imp`、`all`。其余一切（¬ ∧ ∨ ↔ ∃）都是派生记号（见第 2 节）。
+
+**自由变元与代入**：
+* `freeVars φ`：`∀x φ` 会把 `x` 从自由变元表里删掉（`dropVar`）；
+* `boundVars φ`：被量词约束的变元；
+* `substVar x t φ`：单点代入 `φ[t/x]`，实现时 `∀x` 内部的 `x` 保持不动（定格变元，避免捕获）。
+"""
+            )
+
+            st.markdown(
+                """
+#### 2. 派生记号：∧、∨、↔、∃ 全部由 ¬、→ 构造
+
+| 记号 | 定义 | 说明 |
+|---|---|---|
+| `¬φ` | `φ → ⊥` | 否定 |
+| `φ ∧ ψ` | `¬(φ → ¬ψ)` | 合取 |
+| `φ ∨ ψ` | `¬φ → ψ` | 析取 |
+| `φ ↔ ψ` | `(φ → ψ) ∧ (ψ → φ)` | 双蕴涵 |
+| `∃x φ` | `¬∀x ¬φ` | 存在 |
+
+在 Lean 里这些都是 `abbrev`，所以**定义性展开**：写证明时可以直接把它们当 `→`、`⊥`、`∀` 用，
+不需要任何转换引理；而打印器又用模式识别把它们还原成 ∧/∨/↔/∃ 的样子。
+
+这样做的好处：
+1. 归纳定义只有 4 个构造子 → `subst`、`freeVars`、结构归纳的分支都只有 4 个，不易出错；
+2. 公理模式不必为每个联结词各写一套引入/消去公理（否则要多 8 条以上，见 7.4）；
+3. 语义上仍然完备：经典逻辑里 ∧∨↔∃ 都能用 ¬→∀ 表达。
+"""
+            )
+
+            st.markdown(
+                """
+#### 3. 逻辑公理 A0–A6
+
+| 编号 | 模式 | 作用 |
+|---|---|---|
+| A0 | `⊥ → φ` | 爆炸原理：从假推出一切 |
+| A1 | `φ → (ψ → φ)` | 弱化（加前件） |
+| A2 | `(φ → (ψ → χ)) → ((φ → ψ) → (φ → χ))` | 蕴含分配（三段论 / 演绎定理的核心） |
+| A3 | `(¬ψ → ¬φ) → (φ → ψ)` | 逆否形式，提供**经典性** |
+| A4 | `∀x φ → φ[t/x]`（`SubstOK x t φ`） | 全称消去，带可替换性侧条件 |
+| A5 | `∀x (φ → ψ) → (∀x φ → ∀x ψ)` | 量词对蕴含的分配 |
+| A6 | `φ → ∀x φ`（`x ∉ FV φ`） | 概括（当 x 不自由出现时） |
+
+分工说明：
+
+* **A1 + A2** 只讲蕴含，是"演绎定理"能成立的全部燃料——这就是为什么证明规范可以"按元定理扩充"：
+  只要把假设压栈，A1/A2 就能把它变成实质蕴含；
+* **A3** 是经典逻辑的开关：A0 + A3 给出双重否定消去 `¬¬φ → φ` 与排中律 `φ ∨ ¬φ`；
+* **A4–A6** 让 `∀` 行为正确：A4 是消去、A5 是分配、A6 是引入（带侧条件），三者配合才能证明概括定理；
+* A6 的侧条件不可省：若允许对含 `x` 自由的公式概括，就会从 `P(x)` 推出 `∀x P(x)`（语义为假）。
+
+> 注意：本项目**没有**额外的"Gen 公理"，概括是规则（见第 5 节），因为它的侧条件依赖上下文。
+"""
+            )
+
+            st.markdown(
+                """
+#### 4. 等词公理
+
+| 编号 | 模式 | 直觉 |
+|---|---|---|
+| Eq1 | `t = t` | 自反 |
+| Eq2 | `x = y → (P(…, x, …) → P(…, y, …))` | 等词可替换（只给到原子公式） |
+
+只给到**原子公式**就够了：复合公式的可替换性不必再作公理，用 Eq2 对原子公式逐层归纳即可得到
+（这正是"等价替换定理"要证的内容，本项目标注为未形式化）。
+
+`Eq2` 在 Lean 里的写法用 `us ++ Term.var x :: vs` 表示"x 出现在某个位置"，
+一条模式覆盖所有谓词、所有位置，不必按元数逐条列举。
+"""
+            )
+
+            st.markdown(
+                """
+#### 5. 推理规则：MP 与 Gen
+
+| 规则 | 形式 | 说明 |
+|---|---|---|
+| **MP** | 由 `φ → ψ` 与 `φ` 得 `ψ` | 唯一的命题级规则 |
+| **Gen** | 由 `φ` 得 `∀x φ`（要求 `x` 不在**上下文任何公式**中自由出现） | 唯一的量词级规则 |
+
+**Gen 的侧条件为什么必要**（反例）：若允许无条件概括，取 `Γ = {P(x)}`：
+
+```
+P(x) ⊢ P(x)             （假设）
+P(x) ⊢ ∀x P(x)          （无条件 Gen）
+⊢ P(x) → ∀x P(x)        （演绎定理）
+```
+
+最后一条在标准语义下为假（存在 P 只对某个 x 成立），系统立刻不一致。
+
+**三个侧条件各自管什么**：
+
+| 侧条件 | 出现位置 | 约束的对象 |
+|---|---|---|
+| `SubstOK x t φ` | 公理 A4 | 项 `t` 中的变元不被 `φ` 的量词"捕获" |
+| `x ∉ FV φ` | 公理 A6 | 被概括的公式本身 |
+| `∀ψ ∈ Γ, x ∉ ψ.freeVars` | 规则 Gen | **上下文**（Γ 的每个公式） |
+
+第三条最容易忽略，也最容易被误当成"和 A6 重复"——它管的是假设，不是结论。
+"""
+            )
+
+            st.markdown(
+                """
+#### 6. 证明的形式与规范
+
+`Derive Γ φ` 是一个 **Type 值**的归纳族，四个构造子就是"证明可以怎么造"：
+
+| 构造子 | 含义 |
+|---|---|
+| `hyp` | 用了上下文里的一条假设（证据是 `φ ∈ Γ`） |
+| `ax` | 用了一条逻辑公理（证据是 `Ax φ`） |
+| `mp` | 由两条推演经 MP 得到 |
+| `gen` | 由一条推演经 Gen 得到（附带侧条件证据） |
+
+所以一个证明**就是一棵树**，叶子是假设或公理，内部结点是 MP / Gen。
+
+"按元定理扩充证明规范"在这套表示下是**可执行**的：演绎定理、概括定理、弱化、三段论……
+都是对证明树的递归函数（`Derive.deduction` 等），调用它们得到的仍然是同一类型 `Derive Γ φ` 的元素，
+所以扩充不会污染"公理 + MP + Gen"这个最小内核——把宏全部展开后，树里只剩这四类结点。
+"""
+            )
+
+            st.markdown(
+                """
+#### 7. Lean 4 里的技术性构造：`Ax` 与 `Derive` 怎么落地
+
+##### 7.1 公理集是无限集，用一个索引归纳族表示
+
+A0–A6 是**公理模式**：每个公式 φ 都给出 A0 的一条实例，所以公理集无限。Lean 里不是"列一张无限清单"，而是定义一个**以公式为索引**的归纳族：
+
+```lean
+inductive Ax : Formula → Type where
+  | a0 (φ : Formula) : Ax (imp falsum φ)
+  | a1 (φ ψ : Formula) : Ax (imp φ (imp ψ φ))
+  | a2 (φ ψ χ : Formula) : Ax (imp (imp φ (imp ψ χ)) (imp (imp φ ψ) (imp φ χ)))
+  | a3 (φ ψ : Formula) : Ax (imp (imp (neg ψ) (neg φ)) (imp φ ψ))
+  | a4 (x : Nat) (t : Term) (φ : Formula) : SubstOK x t φ → Ax (imp (all x φ) (substVar x t φ))
+  | a5 (x : Nat) (φ ψ : Formula) : Ax (imp (all x (imp φ ψ)) (imp (all x φ) (all x ψ)))
+  | a6 (x : Nat) (φ : Formula) : x ∉ φ.freeVars → Ax (imp φ (all x φ))
+  | eqRefl (t : Term) : Ax (eq t t)
+  | eqSubst (p : Nat) (us vs : List Term) (x y : Nat) :
+      Ax (imp (eq (Term.var x) (Term.var y))
+            (imp (atom p (us ++ Term.var x :: vs)) (atom p (us ++ Term.var y :: vs))))
+```
+
+四个技术要点：
+
+1. **`Ax : Formula → Type` 冒号右边是索引**：`Ax ψ` 这个类型非空，当且仅当 ψ 是一条公理。构造子把索引写在返回类型里（`a1 (φ ψ) : Ax (imp φ (imp ψ φ))`），Lean 在构造时自动做合一，不需要额外的"这个公式是不是公理"的判定函数。
+2. **一个构造子 = 一条公理模式 = 无限多条公理**：`a1 (φ ψ)` 的可变部分就是它的参数；`Ax` 一共 9 个构造子，正好是 A0–A6 加等词两条。
+3. **侧条件写成构造子的显式参数**：`a4` 带 `SubstOK x t φ`，`a6` 带 `x ∉ φ.freeVars`。于是 `Ax.a4 x t φ h` 这个值里**存着**那份可替换性证据，后续要用时可以取出来复用；若写成 `where` 子句或隐式 Prop 字段，这份证据就拿不到了。
+4. **为什么是 `Type` 而不是 `Prop`**：`Prop` 值不能做大消去（large elimination），"看这条公理是哪一条、把它的名字算成字符串"这种计算就写不出来。写成 `Type` 后，`axName`（公理名）与 `render`（证明树文本）才能对 `Ax` 做模式匹配、算出结果。
+
+##### 7.2 等词公理里 `us ++ Term.var x :: vs` 的作用
+
+`x` 可能出现在原子公式的第 1、第 3……个参数位置，参数个数也不固定。用"某个前缀 `us` + `x` + 某个后缀 `vs`"来表示，一条模式就覆盖了**所有位置与所有元数**，不必为每个元数单独写一条公理。
+
+##### 7.3 `Derive` 也是索引族，但 Γ 是参数、φ 是索引
+
+```lean
+inductive Derive (Γ : List Formula) : Formula → Type where
+  | hyp {φ : Formula} : φ ∈ Γ → Derive Γ φ
+  | ax  {φ : Formula} : Ax φ → Derive Γ φ
+  | mp  {φ ψ : Formula} : Derive Γ (imp φ ψ) → Derive Γ φ → Derive Γ ψ
+  | gen {φ : Formula} (x : Nat) : (∀ ψ ∈ Γ, x ∉ ψ.freeVars) → Derive Γ φ → Derive Γ (all x φ)
+```
+
+- **`Γ` 在冒号左边 = 参数**（全族共享），**`φ` 在右边 = 索引**（每个构造子指定自己的结论）。这一区分让类型系统直接看住"同上下文内推理"：`mp` 要求两个前提在**同一个 Γ** 下，所以"把封闭引理搬进非空上下文"必须显式实现——这正是本文件所有引理都参数化在 Γ 上的原因。
+- **`hyp` 的证据是 `φ ∈ Γ`**，它可以被分解（`List.mem_cons`），因此"用的是哪一条假设"在元定理里能做分支：演绎定理的 `hyp` 分支就是靠这个区分"假设恰好是 φ 本身"与"假设在 Γ 里"。
+- **`gen` 的侧条件是一个显式参数** `(hx : ∀ ψ ∈ Γ, x ∉ ψ.freeVars)`：想用概括规则就必须交出这份证据。`Q.noSide`（空上下文）与 `Q.sideCons`（加一条假设）就是构造这份证据的两个工具。
+- **隐式参数 `{φ ψ}`** 由期望类型推断，因此 `mp d1 d2` 的读法和逻辑规则写法一致，写证明时不必手填公式。
+
+##### 7.4 若换一种写法会失去什么
+
+| 若这么写 | 后果 |
+|---|---|
+| `inductive Derive : List Formula → Formula → Prop` | 证明树不能遍历、不能打印、不能 `#eval`；演绎定理只能是存在性陈述，拿不到具体证明 |
+| 公理用 `axiom a1 : ∀ φ ψ, ...` 平铺 | 无法按模式匹配"这是哪条公理"，`axName` 写不出来，证明树与依赖网都没有规则名可显示 |
+| 侧条件写成 `where` 子句或隐式 Prop | 证据取不出来复用，每次用都得重证一遍侧条件 |
+| 把 ∧、∨、↔、∃ 当原始符号 | 公理模式要多出 8 条左右（每个联结词的引入/消去），结构归纳也多出 4 个分支 |
+
+一句话：把"公理"和"推演"都做成 **Type 值索引族**，"公理是模式、证明是树、元定理是可执行变换"这三件事才能在同一个对象层里同时成立。
+"""
+            )
+
+            st.markdown(
+                """
+#### 8. 常见问题
+
+**Q1：为什么不把 ∧、∨、↔、∃ 当原始符号？**
+A：它们都能用 ¬、→、∀ 定义（第 2 节），而每多一个原始符号就要多一组公理和一组结构归纳分支。
+定义成 `abbrev` 后，公理只有 A0–A6 + 两条等词公理，证明树也只有四类结点。
+
+**Q2：A3 为什么写成 `(¬ψ → ¬φ) → (φ → ψ)` 这种"逆否"形状？**
+A：这个形状配 A1/A2 最好用：它会直接给出经典的逆否推理与双重否定消去；
+而更常见的 `(φ → ψ) → (¬ψ → ¬φ)` 在此系统里可由 A1/A2/A3 推出（`Derive.contrapos`）。
+
+**Q3：A0 和 A3 是不是重复了？**
+A：不重复。A0 是"假推出一切"（⊥ 消去），A3 是经典否定律；只用 A0 + A1 + A2 得到的是直觉主义逻辑，
+加上 A3 才升级为经典逻辑。本项目的一阶逻辑是**经典**的，所以 A3 不能省。
+
+**Q4：这与常见教材（如 Enderton）的系统有何不同？**
+A：公理条数与写法不同，但可证性相同：Enderton 用 A1–A3（含 `∀x(φ→ψ)→(∀xφ→∀xψ)` 与 `φ→∀xφ`）+
+Gen，本项目把"概括"单列为规则并显式写出侧条件，因此演绎定理可以陈述为最强形式（无需额外限制）。
+
+**Q5：这套系统有语义部分吗（可靠性 / 完备性）？**
+A：没有形式化。本栏目只做**证明论**部分（语法、公理、推演、元定理），
+没有引入一阶结构、满足关系与语义后承；本系统相对标准一阶语义既可靠又完备，但那部分属于模型论，不在本栏目范围内。
+"""
+            )
+
+        with sub_dep:
+            st.caption(
+                "节点 = `FirstOrder.lean` 中所有与推演有关、且已编译通过的条目（元定理 + 逻辑内定理）；"
+                "箭头由「被引用的引理」指向「引用它的定理」，沿箭头向上读就是“它用了谁的证明”。"
+                "越靠下的层越基础：最底层的条目只由公理 / MP / Gen 搭成。"
+                "鼠标悬停在节点上可看完整名字与直接依赖。"
+            )
+            _dep_nodes = _fol_parse_deps_multi(_fol_files)
+            if not _dep_nodes:
+                st.warning("未能从源码解析出依赖关系。")
+            else:
+                _show_meta = st.checkbox(
+                    "同时显示元定理层（Derive 元推演 / Q 量词工具）",
+                    value=True, key="fol_dep_meta",
+                    help="取消勾选后只保留 Thm 命名空间下的逻辑内定理，图会变小但会隐藏跨层依赖",
+                )
+                _fig, _dn, _de, _dl = _fol_dep_fig(_dep_nodes, _show_meta)
+                _rev: dict[str, list[str]] = {n["full"]: [] for n in _dep_nodes}
+                for _n in _dep_nodes:
+                    for _d in _n["deps"]:
+                        if _d in _rev:
+                            _rev[_d].append(_n["short"])
+                _by_full = {n["full"]: n for n in _dep_nodes}
+
+                with st.container(border=True):
+                    st.caption(
+                        f"{_dn} 个已证条目 · {_de} 条直接依赖边 · 最长依赖链 {_dl} 层　|　"
+                        "**点击任意节点**即可弹出该条目的证明；悬停看完整名字与直接依赖；滚轮可缩放"
+                    )
+                    if _fig is not None:
+                        _ev = st.plotly_chart(
+                            _fig, use_container_width=True, key="fol_dep_chart",
+                            on_select="rerun", selection_mode="points",
+                            config={"displayModeBar": False, "scrollZoom": True},
+                        )
+                        _pts = ((_ev or {}).get("selection") or {}).get("points") or []
+                        if _pts:
+                            _picked = _pts[0].get("customdata")
+                            _nd = _by_full.get(_picked)
+                            if _nd:
+                                _lines = open(_nd["file"], encoding="utf-8").read().splitlines()
+                                _fol_proof_dialog(
+                                    _nd["full"],
+                                    "\n".join(_lines[_nd["line"]:_nd["end"]]).rstrip(),
+                                    _nd["line"] + 1, _nd["end"],
+                                    "、".join(f"`{d.rsplit('.', 1)[-1]}`" for d in _nd["deps"])
+                                    or "（只由公理 / MP / Gen 搭成）",
+                                    "、".join(f"`{x}`" for x in sorted(set(_rev[_nd["full"]]))) or "—",
+                                )
+
+                st.markdown("#### 逐条依赖明细")
+                _ns_label = {"Derive": "元推演（Derive）", "Q": "量词工具（Q）", "Thm": "内定理（Thm）"}
+                _rows = [
+                    {
+                        "条目": n["short"],
+                        "中文注释": n.get("title") or "—",
+                        "所属层": _ns_label.get(n["ns"], n["ns"]),
+                        "直接依赖": "、".join(d.rsplit(".", 1)[-1] for d in n["deps"]) or "（仅公理 / MP / Gen）",
+                        "被以下条目引用": "、".join(sorted(set(_rev[n["full"]]))) or "—",
+                    }
+                    for n in _dep_nodes
+                ]
+                st.dataframe(
+                    pd.DataFrame(_rows), use_container_width=True, hide_index=True,
+                    height=min(560, 38 * len(_rows) + 40),
+                )
+
+                _leaf = [n["short"] for n in _dep_nodes if not n["deps"]]
+                if _leaf:
+                    st.caption(
+                        "只由公理 / MP / Gen 直接搭成（不引用其它已证引理）的条目："
+                        + "、".join(_leaf)
+                    )
+
+
+# =====================================================
+# Tab 7：Lean 4 公理体系（独立一页）
+# =====================================================
+with tab_lean_ax:
+    st.markdown(
+        """
+### 0. 先分清两套"公理"
+
+这里讲的不是上上一页那套 A0–A6，而是 **Lean 4 自身**的逻辑基础。
+
+| | 一阶逻辑的 A0–A6 | Lean 4 的公理 |
+|---|---|---|
+| 所在语言 | **对象语言**（我们自己定义的 `Formula`） | **元语言**（依赖类型论） |
+| 是什么 | 归纳族 `Ax : Formula → Type` 的构造子 | kernel 内置的原语声明 |
+| 谁检查 | 由我们写的 `Derive` 归纳族管住 | 由 Lean kernel 直接信任 |
+| 能否证明 | 不需要证明，它们是约定的起点 | **不能**，只能信任（或选择不用） |
+| 能否枚举 | 可以（9 个构造子，模式化） | 可以（三条，加 `axiom`/`sorry` 例外） |
+
+一句话：**A0–A6 是我们"造出来"的数学对象，Lean 的三条公理是"托住"整个证明检查器的东西。**
+下文第 7 节会给出实测数据：本项目的 FOL 形式化到底用到了 Lean 的哪几条公理。
+"""
+    )
+
+    st.markdown(
+        """
+### 1. Lean 4 的逻辑基础：依赖类型论（CIC）
+
+Lean 4 的底层不是一阶逻辑，而是**依赖类型论**（Calculus of Inductive Constructions，CIC 的一个变体）。
+它只有三种语句构造：
+
+| 构造 | 写法 | 直觉 |
+|---|---|---|
+| 函数 / 蕴含 | `A → B` | 给一个 A 的证明，得到 B 的证明 |
+| 依赖函数 / 全称 | `(x : α) → β x`，即 `∀ x, β x` | 对**每一个** x 都给一个 `β x` 的证明 |
+| 归纳类型 | `inductive` | 由构造子生成的最小型（`Nat`、`List`、`And`、`Eq`、我们的 `Derive`） |
+
+配套的三条规则：**λ 抽象**（造函数）、**应用**（用函数）、**归纳/递归**（`rec`，即数学归纳法与结构递归的统一）。
+
+#### 1.1 命题即类型（Curry–Howard 对应）
+
+- `h : P` 读作"h 是命题 P 的一个**证明**"；
+- "若 P 则 Q"就是函数类型 `P → Q`：一个把 P 的证明变成 Q 的证明的程序；
+- "对任意 x 有 P x"就是依赖函数 `∀ x, P x`；
+- "P 且 Q"是归纳类型 `And P Q`（`Prop` 里的积），"P 或 Q"是 `Or P Q`（`Prop` 里的和）；
+- 证明检查 = **类型检查**，而类型检查在 CIC 里是可判定的，所以 Lean 不需要"信任用户"，只需要拒绝类型不对的项。
+
+这就是为什么本项目能把"一阶逻辑的推演"写成归纳族 `Derive`：`Derive Γ φ` 本身就是一个类型，它的元素就是证明树。
+
+#### 1.2 两种相等
+
+| 名称 | 例子 | 判定方式 |
+|---|---|---|
+| 定义性相等（definitional） | `(fun x => x + 1) 2` 与 `3` | kernel 自动归约（β/δ/ι/η），无需证明 |
+| 命题相等（propositional） | `a + b = b + a` | 是一个类型 `Eq`，需要给出证明（`rw`、`simp`、归纳） |
+
+`Eq` 是归纳族，只有构造子 `rfl : a = a`。所有"等词推理"最终都化归为对 `Eq` 的消去（`Eq.rec`/`▸`）加定义性相等。
+
+#### 1.3 宇宙与 `Prop` 的特殊地位
+
+`Type 0 : Type 1 : Type 2 : …`，统称 `Sort u`；而 `Prop` 位于最底层且有一条特殊规则：
+
+- `Prop` 是 **impredicative**（可以量化自身），这使得"命题"可以自由地被更大范围地量化；
+- 但 `Prop` **不能大消去**（large elimination）：不能把 `Prop` 的证明"拆开"去构造一个 `Type` 值的数据。
+
+这条限制正是本项目为什么必须把 `Ax` 与 `Derive` 定义成 `Type` 而不是 `Prop`——否则"根据证明树算出字符串/树结构"就直接不合法（详见「一阶逻辑 → 公理体系详解」第 7 节）。
+
+#### 1.4 归纳族的 recursor 与递归
+
+每个 `inductive` 自动生成 recursor（`Nat.rec`、`List.rec`、`Derive.rec`）。结构递归必须能通过终止性检查，否则要么用 `termination_by` 提供递减度量，要么写成 `partial`。
+`partial def` 会用"不安全"的实现绕过终止性检查——它不参与定理陈述，因此**不会**影响一致性，但也不能用来证定理。
+"""
+    )
+
+    st.markdown(
+        """
+### 2. Lean 4 kernel 的三条公理
+
+Lean 4 的 kernel 只内置三条公理（本质上是三个不可证明的常量声明），其余一切都在此之上构造：
+
+| 公理 | 类型 | 作用 |
+|---|---|---|
+| `propext` | `(a ↔ b) → a = b` | 命题外延：互相蕴含的两个命题视为相等（让 `simp`/`rw` 能改写 `Prop`） |
+| `Quot.sound` | `r a b → Quot.mk r a = Quot.mk r b` | 商类型：等价类的代表元给出相等（`Int`、`Rat`、`ZMod n` 等都靠它） |
+| `Classical.choice` | `Nonempty α → α` | 选择公理：从"存在"取出一个元素 |
+
+三条都是**经典数学**的常规假设，相对 ZFC 都是保守的（可以构造模型），所以 Lean 通常被视为一个可信的证明助手；但严格说，一致性只能"相对于更强的元理论"来论证。
+
+实测（在装着本项目的机器上跑 `#print axioms`）：
+
+```text
+'propext' depends on axioms: [propext]
+'Quot.sound' depends on axioms: [Quot.sound]
+'Classical.choice' depends on axioms: [Classical.choice]
+'Classical.em' depends on axioms: [propext, Classical.choice, Quot.sound]
+'funext' depends on axioms: [Quot.sound]
+```
+
+注意后两行：**排中律与函数外延都不是公理，而是定理**——它们各自"继承"了所用公理。这与"把 LEM 直接当公理"的 Hilbert 系统（例如本项目的一阶逻辑）形成有趣对照：同一件事在对象层是公理、在元层是可证的。
+"""
+    )
+
+    st.markdown(
+        """
+### 3. 四种"看起来像公理"的东西，但性质完全不同
+
+| 机制 | 例子 | 进入 kernel 的方式 | `#print axioms` 表现 | 是否可用于正式证明 |
+|---|---|---|---|---|
+| 真公理 | `propext`、`Quot.sound`、`Classical.choice` | kernel 内置 | 列出自身 | 是（默认信任） |
+| 用户公理 | `axiom foo : P` | 作为常量加入环境 | 列出 `foo` | 是，但会使定理"依赖未证明假设" |
+| 占位符 | `sorry`、`admit` | 生成 `sorryAx` | 列出 `sorryAx` | 编译通过，但**证明未完成** |
+| 不安全实现 | `partial def`、`unsafe def`、`native_decide` | 绕过终止性检查 / 信任编译器（`Lean.ofReduceBool`、`Lean.trustCompiler`） | 通常不显示，但可信基扩大 | `native_decide` 可证命题；`partial` 不能 |
+
+实践建议：`#print axioms` 里出现 `sorryAx` 就意味着"这条定理没证完"；出现自定义 `axiom` 就意味着"多了一条需要读者接受的假设"。
+"""
+    )
+
+    st.markdown(
+        """
+### 4. 怎么自查一条定理用了哪些公理
+
+| 命令 | 作用 |
+|---|---|
+| `#print axioms 名字` | 列出该定理依赖的公理（最重要的一条） |
+| `#check 名字` | 只看类型（陈述） |
+| `#print 名字` | 展开定义/证明项 |
+| `#reduce 表达式` | 用 kernel 归约求值（信得过） |
+| `#eval 表达式` | 用编译器求值（快，但不属于 kernel 证明） |
+| `set_option pp.all true` | 打印完全显式的项（调试类型推断用） |
+
+实践上只要盯住两条：`#print axioms` 里出现 `sorryAx` 说明证明没写完；出现自定义常量说明多了一条假设。
+
+在本项目里，FOL 文件不 `import Mathlib`，所以编译只需
+`lean projects/first-order-logic/logic/FirstOrder.lean`；
+`#print axioms` 这类命令属于 core，无需额外 import。
+"""
+    )
+
+    st.markdown(
+        """
+### 5. 本项目的一阶逻辑形式化用到了 Lean 的哪几条公理（实测）
+
+在 `projects/first-order-logic/logic/FirstOrder.lean` 末尾追加 `#print axioms` 后实测（本机 Lean 4 v4.35.0）：
+
+| 条目 | 实测结果 | 说明 |
+|---|---|---|
+| `Derive.selfImp` | 不依赖任何公理 | 只用 A1、A2 与 MP 构造，纯组合 |
+| `Derive.deduction`（演绎定理） | `[propext]` | 证明中对"假设是不是 φ 本身"做 `by_cases` 与命题改写，用到命题外延 |
+| `Thm.eqSymmImp` | `[propext]` | 同上 |
+| `Formula.subst_id` | `[propext, Quot.sound]` | 证明里用到 `funext`（代入函数外延），而 `funext` 依赖 `Quot.sound` |
+| `Q.forallElim` | `[propext, Quot.sound]` | 经由 `substVar_self` → `subst_id` 带上 `Quot.sound` |
+| `Thm.exAllToAllEx`、`Thm.concreteExample` | `[propext, Quot.sound]` | 同上，纯链式继承 |
+| `Print.fstr`（打印器） | 不依赖任何公理 | 不参与任何定理陈述 |
+
+结论有三条：
+
+1. **没有 `Classical.choice`**：整个一阶逻辑形式化没有使用选择公理，也没有使用排中律的 `Classical.em`
+   （经典逻辑的排中律是在**对象层**用 A0+A3 证出来的，不是借用 Lean 的经典性）。
+   这一点可以直接核对：在 `projects/first-order-logic/logic/FirstOrder.lean` 全文搜索 `Classical` 命中 **0 次**。
+2. **没有 `sorry`、没有自定义 `axiom`**：文件里每个已声明的定理都有完整证明
+   （状态表里标 ❌ 的两个条目是"没写"，而不是用 `sorry` 占位）。
+3. `propext` / `Quot.sound` 只出现在**元层**的技术性步骤里（命题外延、函数外延），
+   它们不代表"一阶逻辑用到了额外数学假设"——真正决定一阶可证性的，仍然是 A0–A6 与 MP/Gen 这套归纳族。
+"""
+    )
+
+    st.markdown(
+        """
+### 6. 两层结构：为什么必须分开
+
+| | 对象层（一阶逻辑） | 元层（Lean 类型论） |
+|---|---|---|
+| 数据 | `Formula`、`Ax`、`Derive` | `Type`/`Prop`/函数/归纳族本身 |
+| "公理" | A0–A6（我们定义的 9 个构造子） | `propext`、`Quot.sound`、`Classical.choice` |
+| "证明" | `Derive Γ φ` 的元素（一棵树） | Lean 的项（类型检查通过即成立） |
+| 元定理 | 对证明树递归的 Lean 函数 | Lean 自身的定理（如 `funext`） |
+| 可以做什么 | 打印证明树、算依赖网、`#eval` 演绎定理 | 证明关于这些对象的一切性质 |
+
+这种"对象层可计算、元层可证明"的双层结构，正是本项目敢把 `Derive` 写成 `Type` 的原因：
+如果 `Derive` 是 `Prop`，证明树就不能被遍历，演绎定理就退化成"存在一棵树"的纯逻辑陈述，
+依赖网、证明树打印、`#eval` 全部无从谈起。
+
+### 7. 信任边界小结
+
+```text
+你的定理
+  └── Lean kernel（约数千行，负责类型检查与定义性归约）
+        ├── 三条公理：propext / Quot.sound / Classical.choice
+        └── 环境里的声明：定义、归纳族、以及你自己加的 axiom
+  另：native_decide / partial / unsafe 会把"编译器"也纳入信任范围
+```
+
+本项目的 FOL 部分**没有扩大**这个边界：无 `axiom`、无 `sorry`、无 `unsafe`
+（唯一一处 `partial def` 是打印器 `Print.fstr`，它只把公式渲染成字符串，不参与任何定理陈述）。
+
+### 8. 想深入的话，按这个顺序读源码
+
+1. Lean 4 工具链 `src/lean/Init/` 目录：`Core.lean`（`Eq`、`Sort`、基础归纳类型）、
+   `Logic.lean`、`Classical.lean`（`Classical.choice`、`em` 的推导）、商类型相关文件（`Quot.sound`）；
+2. 同目录 `src/kernel/`（C++）：类型检查器本体，例如 `type_checker.cpp`；
+3. 官方文档 "Theorem Proving in Lean 4" 第 2–3 章，以及 "Axioms" 一节。
+"""
+    )

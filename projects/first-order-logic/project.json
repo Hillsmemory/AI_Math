@@ -1,0 +1,7 @@
+{
+  "name": "first-order-logic",
+  "title": "一阶逻辑公理体系",
+  "desc": "Hilbert 型一阶逻辑（含等词）在 Lean 4 核心库上的形式化，已拆成模块化工程：Basic 放语法与公理、Derive/Q/Thm/Print 下每条证明一个文件（共 104 个 .lean），模块之间用 import 相连，lake build 编译并打印证明树。",
+  "kind": "fol",
+  "entry": "FirstOrder.lean"
+}

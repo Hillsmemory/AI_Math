@@ -515,6 +515,9 @@ PROOF_COMPLETION_SYSTEM = """你是一名 Lean4 定理证明专家，任务是�
 2. 只输出 tactic 序列本身，例如 `exact ...`、`apply ...`、`rw [...]`、`simp`、`ring`、`omega`、`norm_num`、`linarith`、`tauto`、`aesop`、`intro h`、`ext x`、`constructor`。
 3. 禁止 `sorry` / `admit`。
 4. 引理名必须真实存在；拿不准就用 `omega` / `ring` / `tauto` / `simp` / `aesop` 这类不依赖具体引理名的 tactic。
+5. **禁止「定理偷懒」**：不得直接 `exact` 一条与目标命题等价的现成定理来收尾。例如目标是 `a + b = b + a`，
+   却只写 `exact Nat.add_comm a b`——这是用结论证结论，不算证明。请改用 `induction` / `cases` / `constructor` /
+   `have` 等步骤、配合基础引理 `rw` 逐步构造；若确实是一步自动化，就用 `omega` / `simp` / `ring` / `norm_num`。
 
 ## 输出格式
 只输出一个 ```lean 代码块，代码块内就是那几行 tactic；不要 `theorem`、不要 `import`、不要任何解释文字。"""
@@ -546,7 +549,9 @@ exact ⟨h.2, h.1⟩
 【例2】输入：`theorem t (a b : ℕ) : a + b = b + a := by`
 输出：
 ```lean
-exact Nat.add_comm a b
+induction a with
+| zero => rw [Nat.zero_add, Nat.add_zero]
+| succ n ih => rw [Nat.succ_add, ih, Nat.add_succ]
 ```
 
 【例3】输入：`theorem t (a b : ℤ) : (a + b)^2 = a^2 + 2 * a * b + b^2 := by`

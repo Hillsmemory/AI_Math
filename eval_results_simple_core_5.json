@@ -1,0 +1,65 @@
+{
+  "model": "deepseek-flash",
+  "dataset": "simple_core.jsonl",
+  "max_rounds": 3,
+  "total": 5,
+  "single_pass": 5,
+  "loop_pass": 5,
+  "single_pass_rate": 1.0,
+  "loop_pass_rate": 1.0,
+  "avg_rounds": 1.0,
+  "single_fail_reasons": {},
+  "loop_fail_reasons": {},
+  "details": [
+    {
+      "id": "eval_core_and_comm",
+      "benchmark": "SimpleCore",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 7.4
+    },
+    {
+      "id": "eval_core_and_assoc",
+      "benchmark": "SimpleCore",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 11.2
+    },
+    {
+      "id": "eval_core_or_comm",
+      "benchmark": "SimpleCore",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 9.4
+    },
+    {
+      "id": "eval_core_not_or",
+      "benchmark": "SimpleCore",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 8.2
+    },
+    {
+      "id": "eval_core_not_and",
+      "benchmark": "SimpleCore",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 12.7
+    }
+  ]
+}
