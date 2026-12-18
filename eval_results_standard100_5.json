@@ -1,0 +1,80 @@
+{
+  "model": "deepseek-flash",
+  "dataset": "standard100.jsonl",
+  "max_rounds": 3,
+  "total": 5,
+  "single_pass": 4,
+  "loop_pass": 4,
+  "single_pass_rate": 0.8,
+  "loop_pass_rate": 0.8,
+  "avg_rounds": 1.0,
+  "trivial_citation_hits": 0,
+  "single_fail_reasons": {
+    "unsolved_goals": 1
+  },
+  "loop_fail_reasons": {
+    "no_goals": 1
+  },
+  "details": [
+    {
+      "id": "std_alg_01",
+      "benchmark": "Standard100",
+      "single_pass": true,
+      "single_reason": "",
+      "single_trivial": false,
+      "loop_pass": true,
+      "loop_trivial": false,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 32.7
+    },
+    {
+      "id": "std_alg_02",
+      "benchmark": "Standard100",
+      "single_pass": true,
+      "single_reason": "",
+      "single_trivial": false,
+      "loop_pass": true,
+      "loop_trivial": false,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 34.2
+    },
+    {
+      "id": "std_alg_03",
+      "benchmark": "Standard100",
+      "single_pass": true,
+      "single_reason": "",
+      "single_trivial": false,
+      "loop_pass": true,
+      "loop_trivial": false,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 23.9
+    },
+    {
+      "id": "std_alg_04",
+      "benchmark": "Standard100",
+      "single_pass": false,
+      "single_reason": "unsolved_goals",
+      "single_trivial": false,
+      "loop_pass": false,
+      "loop_trivial": false,
+      "final_rounds": 3,
+      "loop_reason": "no_goals",
+      "elapsed": 113.0
+    },
+    {
+      "id": "std_alg_05",
+      "benchmark": "Standard100",
+      "single_pass": true,
+      "single_reason": "",
+      "single_trivial": false,
+      "loop_pass": true,
+      "loop_trivial": false,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 60.3
+    }
+  ]
+}

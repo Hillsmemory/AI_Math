@@ -1,68 +1,43 @@
 import Mathlib
 
-open Filter
-open scoped Topology
-
 theorem nested_interval_theorem
     (a b : ℕ → ℝ)
-    (ha : Monotone a)
-    (hb : Antitone b)
-    (hle : ∀ n : ℕ, a n ≤ b n)
-    (hlen : Tendsto (fun n : ℕ => b n - a n) atTop (𝓝 0)) :
-    ∃! x : ℝ, ∀ n : ℕ, a n ≤ x ∧ x ≤ b n := by
-  -- a_n 有上界 b_0
-  have hBdd : BddAbove (Set.range a) := by
+    (ha : Monotone a) (hb : Antitone b)
+    (hle : ∀ n, a n ≤ b n)
+    (hdiff : Filter.Tendsto (fun n => b n - a n) Filter.atTop (nhds 0)) :
+    ∃! x : ℝ, ∀ n, a n ≤ x ∧ x ≤ b n := by
+  -- 令 x = sSup (range a)
+  have hne : (Set.range a).Nonempty := ⟨a 0, 0, rfl⟩
+  have hbdd : BddAbove (Set.range a) := by
     refine ⟨b 0, ?_⟩
-    rintro y ⟨n, rfl⟩
+    rintro _ ⟨n, rfl⟩
     exact le_trans (hle n) (hb (Nat.zero_le n))
-
-  -- 取 x = sup_n a_n
-  let x : ℝ := ⨆ n : ℕ, a n
-
-  have hx_ge : ∀ n : ℕ, a n ≤ x := by
+  -- a n ≤ sSup (range a)
+  have hx_lo : ∀ n, a n ≤ sSup (Set.range a) := fun n =>
+    le_csSup hbdd ⟨n, rfl⟩
+  -- sSup (range a) ≤ b n
+  have hx_hi : ∀ n, sSup (Set.range a) ≤ b n := by
     intro n
-    change a n ≤ ⨆ m : ℕ, a m
-    exact le_ciSup hBdd n
-
-  have hx_le : ∀ n : ℕ, x ≤ b n := by
-    intro n
-    change (⨆ m : ℕ, a m) ≤ b n
-    apply ciSup_le
-    intro m
-    by_cases hmn : m ≤ n
+    apply csSup_le hne
+    rintro _ ⟨m, rfl⟩
+    rcases le_total m n with hmn | hmn
     · exact le_trans (ha hmn) (hle n)
-    · have hnm : n ≤ m := by omega
-      exact le_trans (hle m) (hb hnm)
-
-  refine ⟨x, ?_, ?_⟩
-  · intro n
-    exact ⟨hx_ge n, hx_le n⟩
-  · intro y hy
-    -- 对每个 n，x - y 与 y - x 都被区间长度控制
-    have hxy_le : ∀ n : ℕ, x - y ≤ b n - a n := by
-      intro n
-      have hx_high : x ≤ b n := hx_le n
-      have hy_low : a n ≤ y := (hy n).1
-      linarith
-
-    have hyx_le : ∀ n : ℕ, y - x ≤ b n - a n := by
-      intro n
-      have hy_high : y ≤ b n := (hy n).2
-      have hx_low : a n ≤ x := hx_ge n
-      linarith
-
-    have hxy_nonpos : x - y ≤ 0 := by
-      have hconst : Tendsto (fun _ : ℕ => x - y) atTop (𝓝 (x - y)) :=
-        tendsto_const_nhds
-      refine le_of_tendsto_of_tendsto hconst hlen ?_
-      filter_upwards with n
-      exact hxy_le n
-
-    have hyx_nonpos : y - x ≤ 0 := by
-      have hconst : Tendsto (fun _ : ℕ => y - x) atTop (𝓝 (y - x)) :=
-        tendsto_const_nhds
-      refine le_of_tendsto_of_tendsto hconst hlen ?_
-      filter_upwards with n
-      exact hyx_le n
-
-    linarith
+    · exact le_trans (hle m) (hb hmn)
+  -- 存在性
+  refine ⟨sSup (Set.range a), fun n => ⟨hx_lo n, hx_hi n⟩, ?_⟩
+  -- 唯一性
+  intro y hy
+  have hbound : ∀ n, |y - sSup (Set.range a)| ≤ b n - a n := by
+    intro n
+    rw [abs_le]
+    constructor
+    · linarith [hx_hi n, (hy n).1]
+    · linarith [hx_lo n, (hy n).2]
+  have hc : Filter.Tendsto (fun _ : ℕ => |y - sSup (Set.range a)|)
+      Filter.atTop (nhds |y - sSup (Set.range a)|) := tendsto_const_nhds
+  have habs : |y - sSup (Set.range a)| ≤ 0 :=
+    le_of_tendsto_of_tendsto' hbound hc hdiff
+  have habs_zero : |y - sSup (Set.range a)| = 0 :=
+    le_antisymm habs (abs_nonneg _)
+  have hsub : y - sSup (Set.range a) = 0 := abs_eq_zero.mp habs_zero
+  linarith

@@ -23,3 +23,8 @@ app/.api_keys.json
 # Lake 构建产物（projects/ 下各子项目）
 **/.lake/
 
+# Office 打开文件时产生的临时锁文件
+~$*
+docs/~$*
+
+

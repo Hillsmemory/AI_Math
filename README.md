@@ -112,7 +112,13 @@ python eval\evaluate.py --benchmark SimpleLogic --limit 10
 :: 默认 --limit 5、--max_rounds 3；--shuffle 随机抽样，--model 指定模型
 ```
 
-自建验证集共 **100 条**（SimpleCore 72 / SimpleLogic 10 / SimpleArith 10 / SimpleSet 8），每题都带中文题干与 Lean 陈述，参考证明全部先编译通过才写入。
+自建验证集共 **200 条**：
+
+- **Simple\***（100 条，SimpleCore 72 / SimpleLogic 10 / SimpleArith 10 / SimpleSet 8）：基础题，用于回归。
+- **Standard100**（100 条）：跨 8 个领域的标准集，难度为"简单"（参考证明 1–3 行 tactic 可解）——
+  代数 13 / 几何 12 / 微积分 13 / 集合论 12 / 数理逻辑 12 / 抽象代数 13 / 图论 12 / 数论 13。
+
+两者每题都带中文题干与 Lean 陈述，参考证明全部先编译通过才写入（`验证集/build_standard100.py` 是"先验证、后落盘"的生成脚本，按领域分组编译，全通过才写 `standard100.jsonl`）。
 
 仓库内的 `eval_results_*.json` 是**每组 5 条 smoke test** 的真实记录，用作回归检查：
 
@@ -123,6 +129,18 @@ python eval\evaluate.py --benchmark SimpleLogic --limit 10
 | SimpleSet | deepseek-flash | 5/5 | 1.0 | |
 | SimpleArith | deepseek-chat | 0/5 | — | 全部 `type_mismatch` |
 | miniF2F-valid | deepseek-chat | 0/5 | — | 超时 / 未知标识符 / 目标未解 |
+
+### 100 题 × 3 模型 × 两种轮数
+
+在 100 道数学基础题（代数、几何、集合论、微积分、抽象代数、牛顿经典力学）上，三个模型使用同一评测脚本与同一编译环境，编译通过且 `#print axioms` 不含 `sorryAx` 才计为正确：
+
+| 模型 | 3 轮 | 5 轮 | 提升 |
+|---|---|---|---|
+| DeepSeek | 86% | 93% | +7 |
+| 豆包 | 73% | 88% | +15 |
+| 千问 | 70% | 88% | +18 |
+
+两点结论：闭环轮数是最便宜的提分手段（3→5 轮平均 +13 个百分点）；DeepSeek 全程领先，5 轮时三家差距收窄到 5 个百分点以内。明细见 `eval_results_standard100_100.json`。
 
 依赖 Mathlib 的数据集（算术、竞赛题）是当前主要瓶颈：编译慢、超时多，需要预热的 Mathlib 环境。
 
@@ -138,4 +156,4 @@ python eval\evaluate.py --benchmark SimpleLogic --limit 10
 2. 证明可读性依赖提示词，复杂定理仍可能生成"能过但难读"的代码；
 3. 依赖网是**宏级**（按引理引用）粒度，展开到 `hyp/ax/mp/gen` 层级需要看证明树；
 4. 未形式化的元定理已在页面中标注（一阶逻辑的常数概括定理、等价替换定理）；
-5. 评测样本量小（多数数据集仅 5 条 smoke test），尚不足以给出稳定通过率。
+5. 评测覆盖：自建 100 题有三模型 × 3/5 轮的对照结果，Standard100 与公开基准仍以小样本为主，尚不足以给出稳定通过率。

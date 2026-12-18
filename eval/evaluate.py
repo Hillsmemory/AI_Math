@@ -69,6 +69,8 @@ BENCHMARK_FILES = {
     "SimpleSet": "simple_set.jsonl",
     # 无 Mathlib 轻量集：header 仅 import Lean，编译极快（tactic 全部来自 core）
     "SimpleCore": "simple_core.jsonl",
+    # 100 条标准集：代数/几何/微积分/集合论/数理逻辑/抽象代数/图论/数论，难度简单
+    "Standard100": "standard100.jsonl",
     # 原始竞赛/研究级数据集（难度高）
     "miniF2F": "minif2f_valid.jsonl",
     "miniF2F_test": "minif2f_test.jsonl",
@@ -327,8 +329,10 @@ def main():
     else:
         print("\n可评测的测试集：")
         core = [i for i, n in enumerate(choices) if n in NO_MATHLIB_BENCHMARKS]
-        simple = [i for i, n in enumerate(choices) if n not in NO_MATHLIB_BENCHMARKS and n.startswith("Simple")]
-        hard = [i for i, n in enumerate(choices) if n not in NO_MATHLIB_BENCHMARKS and not n.startswith("Simple")]
+        simple = [i for i, n in enumerate(choices) if n not in NO_MATHLIB_BENCHMARKS
+                  and (n.startswith("Simple") or n == "Standard100")]
+        hard = [i for i, n in enumerate(choices) if n not in NO_MATHLIB_BENCHMARKS
+                and not (n.startswith("Simple") or n == "Standard100")]
         if core:
             print("  —— 不依赖 Mathlib（核心库，编译快）——")
             for i in core:
@@ -348,6 +352,14 @@ def main():
         else:
             print(f"⚠ 无效输入，自动使用默认：{choices[0]}")
         fname = BENCHMARK_FILES[choices[idx]]
+
+        _n = input(f"评测题数（回车 = {args.limit}，输入数字可改）：").strip()
+        if _n.isdigit() and int(_n) > 0:
+            args.limit = int(_n)
+        _r = input(f"闭环最大轮数（回车 = {args.max_rounds}，输入数字可改）：").strip()
+        if _r.isdigit() and int(_r) > 0:
+            args.max_rounds = int(_r)
+        print(f"✅ 已选择：{choices[idx]}，题数 {args.limit}，轮数 {args.max_rounds}\n")
 
     try:
         rows = load_rows(fname)

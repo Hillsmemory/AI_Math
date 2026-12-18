@@ -1121,6 +1121,7 @@ def _fol_build_nodes(decls: dict[str, dict], require_derive: bool = True) -> lis
                  v.get("doc") or v.get("header") or "")
         out.append({"full": k, "short": v["short"], "ns": v["ns"], "ord": v["ord"],
                     "line": v["line"], "end": v["end"], "file": v["file"],
+                    "kind": v.get("kind", ""),
                     "title": _short_label(title),
                     "deps": sorted(set(found), key=lambda x: items[x]["ord"])})
     return out
@@ -1230,19 +1231,178 @@ def _fol_dep_fig(nodes: list[dict], show_meta: bool = True):
     return fig, len(deps), n_edges, maxl + 1
 
 
+_DIALOG_SHOWN: list[bool] = [False]   # 每次脚本重跑都会重新初始化
+
+
+def _open_proof_dialog(*args):
+    """同一次 rerun 里最多弹一个证明窗口。
+
+    Streamlit 规定同一时刻只能开一个 dialog，而「项目管理」与「一阶逻辑」
+    两处依赖网在每次 rerun 都会执行，若两边都还有待处理的选中项就会撞车，
+    报 Only one dialog is allowed to be opened at the same time。
+    """
+    if _DIALOG_SHOWN[0]:
+        return
+    _DIALOG_SHOWN[0] = True
+    _fol_proof_dialog(*args)
+
+
+def _dep_new_pick(key: str, ev) -> str | None:
+    """从 Plotly 的 selection 里取出「本次新点中的节点」。
+
+    Plotly 的选中状态会留在 session_state 里，之后任何一次 rerun（改输入框、
+    切标签页、点别处按钮）都会带着同一个 selection，导致证明窗口反复弹出。
+    这里用 last-pick 记账，只在选中项发生变化时返回一次。
+    """
+    pts = ((ev or {}).get("selection") or {}).get("points") or []
+    if not pts:
+        st.session_state.pop(f"{key}__last", None)
+        return None
+    picked = pts[0].get("customdata")
+    if not picked or st.session_state.get(f"{key}__last") == picked:
+        return None
+    st.session_state[f"{key}__last"] = picked
+    return picked
+
+
+_FOL_NS_CATEGORY = {"Derive": "元定理", "Q": "逻辑内定理", "Thm": "逻辑内定理"}
+
+
+def _node_intro(node: dict, fol: bool) -> str:
+    """生成弹窗右上角的一行简短介绍。
+
+    - 一阶逻辑项目：按命名空间分「元定理」（`Derive` 元推演层，如演绎定理、三段论）
+      与「逻辑内定理」（`Thm` 内定理 + `Q` 量词工具层，证明的是 ⊢ φ 形式的定理），
+      其余（`Basic` / `Print` 等）标「定义」；
+    - 其它项目（如皮亚诺算术）：定理标「命题」，`def` / `abbrev` / `inductive` 标「定义」。
+
+    冒号后面取节点已有的中文短标签，没有则退回 Lean 声明的短名。
+    """
+    _title = (node.get("title") or "").strip() or node.get("short") or node["full"]
+    if fol:
+        _cat = _FOL_NS_CATEGORY.get(node.get("ns") or "", "定义")
+    elif (node.get("kind") or "").lower() in ("def", "abbrev", "inductive"):
+        _cat = "定义"
+    else:
+        _cat = "命题"
+    return f"{_cat}：{_title}"
+
+
+_DOC_CACHE: dict[str, tuple] = {}
+
+
+def _scan_docs(path: str) -> tuple[list, str]:
+    """扫出一个 .lean 文件里的全部文档注释：声明上方的 `/-- -/` 与文件头的 `/-! -/`。"""
+    try:
+        _mt = os.path.getmtime(path)
+    except OSError:
+        return [], ""
+    _hit = _DOC_CACHE.get(path)
+    if _hit and _hit[0] == _mt:
+        return _hit[1], _hit[2]
+    try:
+        _lines = open(path, encoding="utf-8").read().splitlines()
+    except OSError:
+        return [], ""
+    _docs: list[tuple] = []
+    _module = ""
+    _i = 0
+    while _i < len(_lines):
+        _s = _lines[_i].lstrip()
+        if _s.startswith(("/-!", "/--")):
+            _j = _i
+            while _j < len(_lines) and "-/" not in _lines[_j]:
+                _j += 1
+            _txt = "\n".join(_lines[_i:_j + 1])
+            if _s.startswith("/-!"):
+                _module = _txt
+            else:
+                _docs.append((_i, _j, _txt))
+            _i = _j + 1
+            continue
+        _i += 1
+    _DOC_CACHE[path] = (_mt, _docs, _module)
+    return _docs, _module
+
+
+def _doc_fields(doc: str) -> dict[str, str]:
+    """把文档注释拆成 {字段名: 内容}，字段形如 `**命题**：…`。"""
+    _body = re.sub(r"^\s*/-+!?", "", doc.strip())
+    _body = re.sub(r"-/\s*$", "", _body).strip()
+    _out: dict[str, str] = {}
+    for _part in re.split(r"\n(?=\*\*[^*\n]{1,10}\*\*)", _body):
+        _m = re.match(r"\*\*([^*\n]+)\*\*\s*[：:]\s*([\s\S]*)", _part.strip())
+        if _m:
+            _out[_m.group(1).strip()] = re.sub(r"\s*\n\s*", " ", _m.group(2)).strip()
+    return _out
+
+
+def _standard_proof_md(path: str, decl_line: int) -> str:
+    """取该声明自己（或所在文件）的中文说明，整理成「要证 / 证 / 依赖」的标准写法。"""
+    if not path:
+        return ""
+    _docs, _module = _scan_docs(path)
+    _best = None
+    for _a, _b, _txt in _docs:
+        if _b < decl_line and (_best is None or _b > _best[1]):
+            _best = (_a, _b, _txt)
+    _decl_doc = _best[2] if (_best and decl_line - _best[1] <= 6) else ""
+    _doc = _decl_doc or _module
+    _f = _doc_fields(_doc)
+    if not (_f.get("命题") or _f.get("证明思路") or _f.get("内容")) and _module:
+        _mf = _doc_fields(_module)
+        if _mf.get("命题") or _mf.get("证明思路"):
+            _f, _doc = _mf, _module
+    _claim = _f.get("命题") or _f.get("内容") or ""
+    _idea = _f.get("证明思路") or _f.get("设计说明") or ""
+    _deps = _f.get("依赖") or ""
+    _rows = []
+    if _claim:
+        _rows.append(f"- **要证**：{_claim}")
+    if _idea:
+        _rows.append("- **证**：" + _idea.replace(" * ", "\n    - "))
+    if _deps:
+        _rows.append(f"- **用到**：{_deps}")
+    if _rows:
+        return "\n".join(_rows)
+    _plain = re.sub(r"^\s*/-+!?", "", _doc.strip())
+    _plain = re.sub(r"-/\s*$", "", _plain).strip()
+    _plain = re.sub(r"\s*\n\s*", " ", _plain)
+    _plain = _plain.replace(" * ", "\n- ")
+    return f"- {_plain}" if _plain else "- **说明**：该条目是定义或工具函数，无独立证明；作用见上方源码。"
+
+
 @st.dialog("节点证明", width="large")
 def _fol_proof_dialog(full: str, snippet: str, lo: int, hi: int,
-                      deps_txt: str, users_txt: str):
+                      deps_txt: str, users_txt: str, intro: str = "",
+                      path: str = ""):
     """点击依赖网节点后弹出的证明窗口。"""
-    st.markdown(f"**`{full}`**　·　源码第 {lo}–{hi} 行")
+    _h1, _h2 = st.columns([3, 2])
+    with _h1:
+        st.markdown(f"**`{full}`**　·　源码第 {lo}–{hi} 行")
+    with _h2:
+        if intro:
+            st.markdown(
+                "<div style='text-align:right;font-size:0.9rem;color:#1e3a8a'>"
+                f"📌 {html.escape(intro)}</div>",
+                unsafe_allow_html=True,
+            )
     _d1, _d2 = st.columns(2)
     with _d1:
         st.markdown("**直接依赖**：" + deps_txt)
     with _d2:
         st.markdown("**被以下条目引用**：" + users_txt)
     st.code(snippet, language="lean")
-    st.caption("`theorem ... := by` / `def ... :=` 下面是完整证明；"
-               "「直接依赖」是它调用过的引理，「被以下条目引用」是把它的结论当引理用的条目。")
+    _std = _standard_proof_md(path, lo - 1)
+    if _std:
+        st.markdown("**📐 标准写法（数学记号）**")
+        st.markdown(_std)
+    st.caption("右上角一行是这条目的分类：一阶逻辑分「元定理」（演绎定理等导出规则）与"
+               "「逻辑内定理」（⊢ φ 形式的定理），其它工程称「命题」。"
+               "`theorem ... := by` / `def ... :=` 下面是完整证明；"
+               "「标准写法」把它翻成人读的数学写法（要证什么、怎么证、用到哪些引理）。"
+               "「直接依赖」是它调用过的引理，「被以下条目引用」是把它的结论当引理用的条目。"
+               "关闭本窗口后不会自己再弹；要重看同一条目，先在图上空白处点一下，再点该节点。")
 
 
 # ============ Tab 结构 ============
@@ -1954,19 +2114,20 @@ with tab_proj:
                             on_select="rerun", selection_mode="points",
                             config={"displayModeBar": False, "scrollZoom": True},
                         )
-                        _dpts = ((_dev or {}).get("selection") or {}).get("points") or []
-                        if _dpts:
-                            _dpick = _dpts[0].get("customdata")
+                        _dpick = _dep_new_pick(f"pm_dep_{_proj['name']}", _dev)
+                        if _dpick:
                             _dnd = _dby.get(_dpick)
                             if _dnd:
                                 _dlines = open(_dnd["file"], encoding="utf-8").read().splitlines()
-                                _fol_proof_dialog(
+                                _open_proof_dialog(
                                     _dnd["full"],
                                     "\n".join(_dlines[_dnd["line"]:_dnd["end"]]).rstrip(),
                                     _dnd["line"] + 1, _dnd["end"],
                                     "、".join(f"`{d.rsplit('.', 1)[-1]}`" for d in _dnd["deps"])
                                     or "（无已证引理依赖）",
                                     "、".join(f"`{x}`" for x in sorted(set(_drev[_dnd["full"]]))) or "—",
+                                    _node_intro(_dnd, _req),
+                                    _dnd["file"],
                                 )
 
         with _mt3:
@@ -2761,19 +2922,20 @@ A：没有形式化。本栏目只做**证明论**部分（语法、公理、推
                             on_select="rerun", selection_mode="points",
                             config={"displayModeBar": False, "scrollZoom": True},
                         )
-                        _pts = ((_ev or {}).get("selection") or {}).get("points") or []
-                        if _pts:
-                            _picked = _pts[0].get("customdata")
+                        _picked = _dep_new_pick("fol_dep_chart", _ev)
+                        if _picked:
                             _nd = _by_full.get(_picked)
                             if _nd:
                                 _lines = open(_nd["file"], encoding="utf-8").read().splitlines()
-                                _fol_proof_dialog(
+                                _open_proof_dialog(
                                     _nd["full"],
                                     "\n".join(_lines[_nd["line"]:_nd["end"]]).rstrip(),
                                     _nd["line"] + 1, _nd["end"],
                                     "、".join(f"`{d.rsplit('.', 1)[-1]}`" for d in _nd["deps"])
                                     or "（只由公理 / MP / Gen 搭成）",
                                     "、".join(f"`{x}`" for x in sorted(set(_rev[_nd["full"]]))) or "—",
+                                    _node_intro(_nd, True),
+                                    _nd["file"],
                                 )
 
                 st.markdown("#### 逐条依赖明细")

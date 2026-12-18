@@ -1,9 +1,9 @@
-ℹ [58/106] Replayed FirstOrder.ProofTrees
-info: FirstOrder/ProofTrees.lean:18:0: ===== ∀x φ ⊢ φ（A4 直接实例） =====
+ℹ [71/106] Replayed FirstOrder.ProofTrees
+info: FirstOrder/ProofTrees.lean:34:0: ===== ∀x φ ⊢ φ（A4 直接实例） =====
 MP ⊢ P(x)
     公理[A4 量词消去] ⊢ (∀x P(x) → P(x))
     假设 ⊢ ∀x P(x)
-info: FirstOrder/ProofTrees.lean:22:0: ===== ∀x∀y φ ⊢ ∀y∀x φ（量词换位） =====
+info: FirstOrder/ProofTrees.lean:38:0: ===== ∀x∀y φ ⊢ ∀y∀x φ（量词换位） =====
 Gen x=y ⊢ ∀y ∀x P(x,y)
     Gen x=x ⊢ ∀x P(x,y)
         MP ⊢ P(x,y)
@@ -11,7 +11,7 @@ Gen x=y ⊢ ∀y ∀x P(x,y)
             MP ⊢ ∀y P(x,y)
                 公理[A4 量词消去] ⊢ (∀x ∀y P(x,y) → ∀y P(x,y))
                 假设 ⊢ ∀x ∀y P(x,y)
-info: FirstOrder/ProofTrees.lean:27:0: ===== {Q(y), ∀y(Q(y)→∀zP(z))} ⊢ ∀x P(x) =====
+info: FirstOrder/ProofTrees.lean:43:0: ===== {Q(y), ∀y(Q(y)→∀zP(z))} ⊢ ∀x P(x) =====
 Gen x=x ⊢ ∀x P(x)
     MP ⊢ P(x)
         公理[A4 量词消去] ⊢ (∀z P(z) → P(x))
@@ -20,14 +20,14 @@ Gen x=x ⊢ ∀x P(x)
                 公理[A4 量词消去] ⊢ (∀y (Q(y) → ∀z P(z)) → (Q(y) → ∀z P(z)))
                 假设 ⊢ ∀y (Q(y) → ∀z P(z))
             假设 ⊢ Q(y)
-info: FirstOrder/ProofTrees.lean:31:0: ===== ∀x∀y φ ⊢ ∀x φ（量词消去） =====
+info: FirstOrder/ProofTrees.lean:47:0: ===== ∀x∀y φ ⊢ ∀x φ（量词消去） =====
 Gen x=x ⊢ ∀x P(x)
     MP ⊢ P(x)
         公理[A4 量词消去] ⊢ (∀y P(x) → P(x))
         MP ⊢ ∀y P(x)
             公理[A4 量词消去] ⊢ (∀x ∀y P(x) → ∀y P(x))
             假设 ⊢ ∀x ∀y P(x)
-info: FirstOrder/ProofTrees.lean:35:0: ===== x = y ⊢ y = x（等词对称，A4/Eq 公理实例） =====
+info: FirstOrder/ProofTrees.lean:51:0: ===== x = y ⊢ y = x（等词对称，A4/Eq 公理实例） =====
 MP ⊢ (x = y → y = x)
     MP ⊢ ((x = y → x = x) → (x = y → y = x))
         公理[A2] ⊢ ((x = y → (x = x → y = x)) → ((x = y → x = x) → (x = y → y = x)))
