@@ -9,6 +9,32 @@
 
 ---
 
+## 零、快速开始（先看这里）
+
+复现分两级：**第一级几分钟就能打开网页**，**第二级才需要装 Lean**。Windows 下均为 PowerShell / cmd 通用命令。
+
+**第一级：打开网页（只需要 Python）**
+
+```bat
+pip install -r app\requirements.txt
+streamlit run app\app.py
+```
+
+浏览器打开提示的 `http://localhost:8501`，侧边栏填入自己的 API Key（DeepSeek / GPT-4o / Qwen 等任意 OpenAI 兼容接口）即可使用生成、翻译、检查等功能。
+仓库里不含任何 Key，必须自备；Key 保存在 `%APPDATA%\nlp-lean4\api_keys.json`，不会进版本库。
+
+**第二级：要真实编译，再装 Lean 工具链**
+
+```bat
+lake exe cache get                                  :: 拉取 Mathlib 预编译缓存（约 1–2 GB）
+cd projects\first-order-logic && lake build          :: 一阶逻辑：104 个模块
+cd projects\peano-arithmetic  && lake build          :: 皮亚诺算术：41 个模块
+```
+
+没装 Lean 也能启动网页：编译器会自动退到「模拟模式」，只做静态检查、不产生真实编译结果，页面上会明确标注「模拟」。
+
+---
+
 ## 一、功能栏目
 
 | 栏目 | 做什么 |
@@ -149,6 +175,14 @@ python eval\evaluate.py --benchmark SimpleLogic --limit 10
 - 只跑演示模式、只调 LLM：几十 KB；
 - 做真实验证：从 Mathlib 官方缓存服务器拉预编译产物，约 1–2 GB（不拉就要自己编译几小时），`.lake/` 会涨到几个 GB；
 - **按 `lake-manifest.json` 锁定的版本拉取**，不要 `lake update`——它会把 Mathlib 升到最新 master，与他人版本不一致。
+
+克隆后拉缓存只需一条命令（在 `lean-playground` 目录下，需先装好 elan / Lean 工具链）：
+
+```bat
+lake exe cache get
+```
+
+没有 Lean 环境也能启动网页：编译器会自动退到「模拟模式」，只做静态检查、不产生真实编译结果。
 
 ## 七、已知限制
 
