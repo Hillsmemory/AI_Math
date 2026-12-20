@@ -28,3 +28,8 @@ app/.api_keys.json
 docs/~$*
 
 
+
+# 报告、答辩与导出文档不纳入版本库
+docs/*.pptx
+docs/*.docx
+docs/*.pdf
