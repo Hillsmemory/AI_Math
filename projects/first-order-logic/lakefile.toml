@@ -1,0 +1,5 @@
+name = "firstorder"
+defaultTargets = ["FirstOrder"]
+
+[[lean_lib]]
+name = "FirstOrder"

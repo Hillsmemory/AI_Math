@@ -1,0 +1,65 @@
+{
+  "model": "deepseek-flash",
+  "dataset": "simple_set.jsonl",
+  "max_rounds": 3,
+  "total": 5,
+  "single_pass": 5,
+  "loop_pass": 5,
+  "single_pass_rate": 1.0,
+  "loop_pass_rate": 1.0,
+  "avg_rounds": 1.0,
+  "single_fail_reasons": {},
+  "loop_fail_reasons": {},
+  "details": [
+    {
+      "id": "eval_union_comm_set",
+      "benchmark": "SimpleSet",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 23.3
+    },
+    {
+      "id": "eval_inter_comm_set",
+      "benchmark": "SimpleSet",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 24.7
+    },
+    {
+      "id": "eval_inter_self_set",
+      "benchmark": "SimpleSet",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 22.7
+    },
+    {
+      "id": "eval_union_self_set",
+      "benchmark": "SimpleSet",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 23.0
+    },
+    {
+      "id": "eval_subset_refl_set",
+      "benchmark": "SimpleSet",
+      "single_pass": true,
+      "single_reason": "",
+      "loop_pass": true,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 25.7
+    }
+  ]
+}

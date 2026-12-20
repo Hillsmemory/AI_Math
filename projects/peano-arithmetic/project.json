@@ -1,0 +1,7 @@
+{
+  "name": "peano-arithmetic",
+  "title": "皮亚诺算术",
+  "desc": "从零形式化皮亚诺算术：自定义归纳类型 N（zero / succ）只带 succ_ne_zero 与 succ_inj 两条公理，递归定义加法、乘法与序，把交换律、结合律、分配律、序的全序性、三岐定理、零的唯一性、强归纳法与有限归纳法拆成每文件一条定理（共 34 条），lake build 编译并打印 #eval 演算结果。",
+  "kind": "lean",
+  "entry": "Peano.lean"
+}

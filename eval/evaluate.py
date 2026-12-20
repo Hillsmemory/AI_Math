@@ -48,6 +48,7 @@ _ensure_lean_path()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
 
 from compiler import LeanCompiler
+from laziness import detect_laziness, lazy_error_message
 from llm_client import LLMClient, PRESET_MODELS
 from prompts import (
     PROOF_COMPLETION_SYSTEM,
@@ -66,6 +67,10 @@ BENCHMARK_FILES = {
     "SimpleLogic": "simple_logic.jsonl",
     "SimpleArith": "simple_arith.jsonl",
     "SimpleSet": "simple_set.jsonl",
+    # 无 Mathlib 轻量集：header 仅 import Lean，编译极快（tactic 全部来自 core）
+    "SimpleCore": "simple_core.jsonl",
+    # 100 条标准集：代数/几何/微积分/集合论/数理逻辑/抽象代数/图论/数论，难度简单
+    "Standard100": "standard100.jsonl",
     # 原始竞赛/研究级数据集（难度高）
     "miniF2F": "minif2f_valid.jsonl",
     "miniF2F_test": "minif2f_test.jsonl",
@@ -75,6 +80,9 @@ BENCHMARK_FILES = {
     "FormalMATH-Lite": "formalmmath_lite.jsonl",
     "MathOlympiadBench": "matholympiadbench.jsonl",
 }
+
+# 不依赖 Mathlib 的基准：header 仅 `import Lean`，编译走核心库、无需预热 Mathlib
+NO_MATHLIB_BENCHMARKS = {"SimpleCore"}
 
 
 # ============ API Key 读取（与 app.py 相同的持久化位置） ============
@@ -140,8 +148,13 @@ def _classify_error(errors: list[str]) -> str:
     return "other"
 
 
-def judge(header: str, statement: str, proof: str, compiler: LeanCompiler) -> tuple[bool, object, str]:
-    """拼接 header + 陈述 + 证明体并编译，返回 (passed, result, reason)"""
+def judge(header: str, statement: str, proof: str, compiler: LeanCompiler,
+          allow_trivial: bool = False) -> tuple[bool, object, str, dict]:
+    """拼接 header + 陈述 + 证明体并编译，返回 (passed, result, reason, lazy)。
+
+    编译通过后还会做「定理偷懒」检测：若证明只是直接引用了与目标等价的现成定理
+    （用结论证结论），默认判为未通过，并把原因作为伪错误喂回修正轮。
+    """
     # 关键：proof 必须缩进拼在 `:= by` 之后，否则 Lean 会把 by 当空证明、
     # 把顶格的 proof 行当成顶层命令，报「unsolved goals + unexpected identifier」
     _indented = "\n".join(("  " + ln) if ln.strip() else ln for ln in (proof or "").splitlines())
@@ -154,12 +167,20 @@ def judge(header: str, statement: str, proof: str, compiler: LeanCompiler) -> tu
     res, _raw = compiler.compile_code_raw(code, on_progress=_heartbeat)
     passed = res.success and not _uses_sorry(proof)
     reason = "" if passed else _classify_error(res.errors or ["编译失败"])
-    return passed, res, reason
+
+    lazy = {"lazy": False, "cited": None, "detail": ""}
+    if passed:
+        lazy = detect_laziness(code, header, statement, proof, compiler)
+        if lazy.get("lazy") and not allow_trivial:
+            passed = False
+            reason = "trivial_citation"
+    return passed, res, reason, lazy
 
 
 # ============ 单题评测 ============
 
-def run_one(llm: LLMClient, compiler: LeanCompiler, rec: dict, max_rounds: int) -> dict:
+def run_one(llm: LLMClient, compiler: LeanCompiler, rec: dict, max_rounds: int,
+            allow_trivial: bool = False) -> dict:
     """对一题跑「单次 vs 反馈闭环」，返回统计字典"""
     header = rec.get("header") or ""
     stmt = (rec.get("formal_statement") or "").rstrip()
@@ -170,7 +191,9 @@ def run_one(llm: LLMClient, compiler: LeanCompiler, rec: dict, max_rounds: int) 
         "benchmark": rec.get("benchmark"),
         "single_pass": False,
         "single_reason": "",
+        "single_trivial": False,
         "loop_pass": False,
+        "loop_trivial": False,
         "final_rounds": 0,
         "loop_reason": "",
         "elapsed": 0.0,
@@ -191,26 +214,32 @@ def run_one(llm: LLMClient, compiler: LeanCompiler, rec: dict, max_rounds: int) 
 
     proof, _ = extract_code_from_response(resp)
     proof = _clean_proof_body(proof)
-    passed, res, reason = judge(header, stmt, proof, compiler)
+    passed, res, reason, lazy = judge(header, stmt, proof, compiler, allow_trivial)
 
     result["single_pass"] = passed
     result["single_reason"] = reason
+    result["single_trivial"] = bool(lazy.get("lazy"))
     if passed:
         result["loop_pass"] = True
         result["final_rounds"] = 1
         print("  └─ ✅ 首轮即通过", flush=True)
         return result
-    print(f"  ├─ ❌ 首轮未通过（原因: {reason}）", flush=True)
+    if reason == "trivial_citation":
+        print(f"  ├─ 🚫 首轮编译通过，但属于「定理偷懒」（{lazy.get('detail')}），不计为通过", flush=True)
+        errors_for_refine = [lazy_error_message(lazy.get("cited"))]
+    else:
+        print(f"  ├─ ❌ 首轮未通过（原因: {reason}）", flush=True)
+        errors_for_refine = res.errors or ["编译失败"]
     _cp = " ".join((proof or "").split()) or "(空)"
     if len(_cp) > 200:
         _cp = _cp[:197] + "..."
     print(f"  │   模型证明体：{_cp}", flush=True)
-    for _e in (res.errors or [])[:8]:
+    for _e in errors_for_refine[:8]:
         print(f"  │   📌 {_e}", flush=True)
 
     # ---- 修正循环（闭环）----
     for rnd in range(2, max_rounds + 1):
-        refine_prompt = build_proof_refine_prompt(proof, res.errors or ["编译失败"])
+        refine_prompt = build_proof_refine_prompt(proof, errors_for_refine)
         print(f"  ├─ 调用 LLM 修正（第 {rnd} 轮）...", flush=True)
         _t = time.time()
         try:
@@ -222,17 +251,23 @@ def run_one(llm: LLMClient, compiler: LeanCompiler, rec: dict, max_rounds: int) 
             break
         proof, _ = extract_code_from_response(resp)
         proof = _clean_proof_body(proof)
-        passed, res, reason = judge(header, stmt, proof, compiler)
+        passed, res, reason, lazy = judge(header, stmt, proof, compiler, allow_trivial)
         result["final_rounds"] = rnd
+        result["loop_trivial"] = bool(lazy.get("lazy"))
         if passed:
             result["loop_pass"] = True
             print(f"  └─ ✅ 第 {rnd} 轮修正后通过", flush=True)
             break
         result["loop_reason"] = reason
-        print(f"  ├─ ❌ 第 {rnd} 轮仍未通过（原因: {reason}）", flush=True)
+        if reason == "trivial_citation":
+            print(f"  ├─ 🚫 第 {rnd} 轮编译通过但仍是「定理偷懒」（{lazy.get('detail')}）", flush=True)
+            errors_for_refine = [lazy_error_message(lazy.get("cited"))]
+        else:
+            print(f"  ├─ ❌ 第 {rnd} 轮仍未通过（原因: {reason}）", flush=True)
+            errors_for_refine = res.errors or ["编译失败"]
         _m = " ".join((proof or "").split())
         print(f"  │   本轮证明体：{_m[:200]}", flush=True)
-        for _e in (res.errors or [])[:8]:
+        for _e in errors_for_refine[:8]:
             print(f"  │   📌 {_e}", flush=True)
 
     return result
@@ -263,6 +298,8 @@ def main():
     ap.add_argument("--max_rounds", type=int, default=3, help="反馈闭环最大轮数（含首轮）")
     ap.add_argument("--shuffle", action="store_true", help="随机抽样而非取前 N 条")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--allow_trivial", action="store_true",
+                    help="允许「定理偷懒」（直接引用与目标等价的现成定理）算通过；默认不允许")
     args, _ = ap.parse_known_args()  # 忽略 Spyder 等环境注入的未知参数，避免直接报错退出
 
     # ---- 模型 ----
@@ -291,9 +328,23 @@ def main():
         fname = BENCHMARK_FILES[args.benchmark]
     else:
         print("\n可评测的测试集：")
-        for i, name in enumerate(choices, 1):
-            tag = "  ← 简单题" if name.startswith("Simple") else ""
-            print(f"  {i}) {name}{tag}")
+        core = [i for i, n in enumerate(choices) if n in NO_MATHLIB_BENCHMARKS]
+        simple = [i for i, n in enumerate(choices) if n not in NO_MATHLIB_BENCHMARKS
+                  and (n.startswith("Simple") or n == "Standard100")]
+        hard = [i for i, n in enumerate(choices) if n not in NO_MATHLIB_BENCHMARKS
+                and not (n.startswith("Simple") or n == "Standard100")]
+        if core:
+            print("  —— 不依赖 Mathlib（核心库，编译快）——")
+            for i in core:
+                print(f"  {i+1}) {choices[i]}  ← 无需 Mathlib")
+        if simple:
+            print("  —— 简单题（依赖 Mathlib）——")
+            for i in simple:
+                print(f"  {i+1}) {choices[i]}")
+        if hard:
+            print("  —— 竞赛/研究级（依赖 Mathlib）——")
+            for i in hard:
+                print(f"  {i+1}) {choices[i]}")
         raw = input("请输入序号（回车 = 1）：").strip()
         idx = 0
         if raw.isdigit() and 1 <= int(raw) <= len(choices):
@@ -301,6 +352,14 @@ def main():
         else:
             print(f"⚠ 无效输入，自动使用默认：{choices[0]}")
         fname = BENCHMARK_FILES[choices[idx]]
+
+        _n = input(f"评测题数（回车 = {args.limit}，输入数字可改）：").strip()
+        if _n.isdigit() and int(_n) > 0:
+            args.limit = int(_n)
+        _r = input(f"闭环最大轮数（回车 = {args.max_rounds}，输入数字可改）：").strip()
+        if _r.isdigit() and int(_r) > 0:
+            args.max_rounds = int(_r)
+        print(f"✅ 已选择：{choices[idx]}，题数 {args.limit}，轮数 {args.max_rounds}\n")
 
     try:
         rows = load_rows(fname)
@@ -313,10 +372,12 @@ def main():
     rows = rows[: args.limit]
     print(f"📄 数据集 = {fname}，评测 {len(rows)} 题（max_rounds={args.max_rounds}）\n")
 
-    # ---- 预热 Mathlib：把预编译 .olean 加载进系统页缓存，后续每题判分走热路径 ----
-    #   Mathlib 源码早已编译成 .olean，无需重编；慢的是每个新 lean 进程要重载这个大的缓存。
-    #   这里先跑一个仅 `import Mathlib` 的空文件触发首次加载，之后每轮判分的编译都会快得多。
-    if compiler.has_mathlib:
+    # ---- 预热 Mathlib（仅当数据集真的 import Mathlib 时） ----
+    #   把预编译 .olean 加载进系统页缓存，后续每题判分走热路径。
+    #   不依赖 Mathlib 的验证集（如 SimpleCore，header 仅 import Lean）直接跳过，
+    #   避免白白等待 1-3 分钟的 Mathlib 冷加载。
+    needs_mathlib = any("import Mathlib" in (r.get("header") or "") for r in rows)
+    if compiler.has_mathlib and needs_mathlib:
         print("🔥 预热 Mathlib（首次约 1-3 分钟，仅此一次）...", flush=True)
         _w0 = time.time()
 
@@ -328,6 +389,8 @@ def main():
             print(f"✅ Mathlib 预热完成（用时 {round(time.time() - _w0, 1)}s），后续判分将明显加快\n", flush=True)
         else:
             print("⚠ Mathlib 预热未完全通过（但缓存已载入），继续评测...\n", flush=True)
+    elif compiler.has_mathlib and not needs_mathlib:
+        print("⚡ 该验证集不依赖 Mathlib，跳过预热（核心库编译即可）\n", flush=True)
 
     # ---- 跑 ----
     results = []
@@ -340,7 +403,7 @@ def main():
             print(f"   题目：{_nl}", flush=True)
         print('='*64, flush=True)
         t0 = time.time()
-        r = run_one(llm, compiler, rec, args.max_rounds)
+        r = run_one(llm, compiler, rec, args.max_rounds, allow_trivial=args.allow_trivial)
         r["elapsed"] = round(time.time() - t0, 1)
         results.append(r)
         _reason = r.get("single_reason") or r.get("loop_reason") or ""
@@ -358,6 +421,7 @@ def main():
     from collections import Counter
     single_reason = Counter(r["single_reason"] for r in results if not r["single_pass"])
     loop_reason = Counter(r["loop_reason"] for r in results if not r["loop_pass"])
+    trivial_hits = sum(1 for r in results if r.get("single_trivial") or r.get("loop_trivial"))
 
     print("\n" + "=" * 60)
     print("评测汇总")
@@ -367,6 +431,7 @@ def main():
     print(f"反馈闭环的 pass@1 : {loop_pass}/{n} = {loop_pass/n*100:.1f}%")
     print(f"闭环相对单次提升  : +{loop_pass - single_pass} 题（{(loop_pass-single_pass)/n*100:.1f} 个百分点）" if n else "")
     print(f"通过题平均收敛轮数: {avg_rounds:.2f}（共 {len(solved_rounds)} 题收敛）")
+    print(f"定理偷懒命中      : {trivial_hits} 题（直接引用等价定理，已判不通过）")
     if single_reason:
         print(f"\n首轮失败原因分布: {dict(single_reason)}")
     if loop_reason:
@@ -387,6 +452,7 @@ def main():
         "single_pass_rate": round(single_pass / n, 4),
         "loop_pass_rate": round(loop_pass / n, 4),
         "avg_rounds": round(avg_rounds, 3),
+        "trivial_citation_hits": trivial_hits,
         "single_fail_reasons": dict(single_reason),
         "loop_fail_reasons": dict(loop_reason),
         "details": results,

@@ -1,0 +1,28 @@
+{
+  "model": "deepseek-flash",
+  "dataset": "simple_core.jsonl",
+  "max_rounds": 1,
+  "total": 1,
+  "single_pass": 1,
+  "loop_pass": 1,
+  "single_pass_rate": 1.0,
+  "loop_pass_rate": 1.0,
+  "avg_rounds": 1.0,
+  "trivial_citation_hits": 0,
+  "single_fail_reasons": {},
+  "loop_fail_reasons": {},
+  "details": [
+    {
+      "id": "eval_core_and_comm",
+      "benchmark": "SimpleCore",
+      "single_pass": true,
+      "single_reason": "",
+      "single_trivial": false,
+      "loop_pass": true,
+      "loop_trivial": false,
+      "final_rounds": 1,
+      "loop_reason": "",
+      "elapsed": 21.6
+    }
+  ]
+}

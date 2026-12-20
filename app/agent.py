@@ -9,6 +9,7 @@ from typing import Callable, Optional
 
 from compiler import LeanCompiler, CompilationResult
 from demo_data import DemoResult, IterationRecord, get_demo
+from laziness import detect_in_file, lazy_error_message
 from prompts import (
     SYSTEM_PROMPT,
     get_system_prompt,
@@ -149,6 +150,18 @@ class ProofAgent:
                     on_progress(round_num, None, "compiling", detail=secs)
 
             compilation = self.compiler.compile_code(current_code, on_progress=_hb)
+
+            # 2.5 定理偷懒检查：编译通过但只是直接搬了与目标等价的现成定理，
+            #     视为未通过，把原因作为「伪编译错误」喂回修正轮
+            if compilation.success:
+                lazy_hit = detect_in_file(current_code, self.compiler)
+                if lazy_hit.get("lazy"):
+                    logger.warning(f"🚫 第 {round_num} 轮属于定理偷懒：{lazy_hit.get('detail')}")
+                    compilation = CompilationResult(
+                        success=False,
+                        errors=[lazy_error_message(lazy_hit.get("cited"))],
+                        error_explanations=["直接引用与目标等价的定理属于用结论证结论，需从基础引理逐步构造"],
+                    )
 
             # 3. 记录本轮迭代
             iterations.append(IterationRecord(
